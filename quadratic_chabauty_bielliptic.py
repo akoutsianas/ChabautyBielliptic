@@ -113,6 +113,28 @@ class QuadraticChabautyBielliptic:
         """
         return all(abs(coef) < 1000 for coef in polynomial.coefficients())
 
+    @staticmethod
+    def _same_point(P, Q):
+        r"""
+        Return ``True`` if the points ``P`` and ``Q`` of `y^2 = f(x)` have the
+        same normalised coordinates.
+
+        Use this instead of ``P == Q`` for points over `\GF{p}` or `\QQ_p`. In
+        Sage 10.10, ``P == Q`` compares `(x_1/x_2)^3`, `y_1/y_2` and
+        `(z_1/z_2)^3`, so when `p \equiv 1 \pmod 3` it says that `(x : y : 1)`
+        and `(\zeta x : y : 1)` are equal for `\zeta^3 = 1`. For example, on
+        `y^2 = x^6 - 2x^4 - 2x^2 + 1` over `\GF{7}` it says that
+        `(2 : 2 : 1) = (4 : 2 : 1)`, because `2^3 = 1` in `\GF{7}`.
+
+        For `p`-adic points, the coordinates are compared up to their
+        precision.
+        """
+        if (P[2] == 0) != (Q[2] == 0):
+            return False
+        if P[2] == 0:
+            return P[1] / P[0]**3 == Q[1] / Q[0]**3
+        return P[0] / P[2] == Q[0] / Q[2] and P[1] / P[2]**3 == Q[1] / Q[2]**3
+
     def _adjusted_prec_elliptic_curve_formal_group_log(self, n):
         r"""
         Compute sufficient `t`-adic precision so that the formal group logarithm
@@ -727,12 +749,13 @@ class QuadraticChabautyBielliptic:
             for Pinf in self.Hp.points_at_infinity():
                 if Pinf in discs:
                     discs.remove(Pinf)
-        # mod out by the automorphisms (x,y) -> (+-x, +-y)
+        # mod out by the automorphisms (x,y) -> (+-x, +-y); the points are
+        # compared with _same_point, because == is wrong for p = 1 mod 3
         discs_new = []
         for P in discs:
-            if (self.Hp(P[0], -P[1], P[2]) in discs_new
-                    or self.Hp(-P[0], P[1], P[2]) in discs_new
-                    or self.Hp(-P[0], -P[1], P[2]) in discs_new):
+            images = [self.Hp(P[0], -P[1], P[2]), self.Hp(-P[0], P[1], P[2]),
+                      self.Hp(-P[0], -P[1], P[2])]
+            if any(self._same_point(Q, R) for Q in images for R in discs_new):
                 continue
             discs_new.append(P)
         self.discs = discs_new
@@ -1060,9 +1083,10 @@ class QuadraticChabautyBielliptic:
                     rational_points_auto.append(P)
                 other_points_auto = []
                 for P in other_points[l]:
-                    if (self.HQp(P[0], -P[1], P[2]) in other_points_auto
-                            or self.HQp(-P[0], P[1], P[2]) in other_points_auto
-                            or self.HQp(-P[0], -P[1], P[2]) in other_points_auto):
+                    # compared with _same_point, because == is wrong for p = 1 mod 3
+                    images = [self.HQp(P[0], -P[1], P[2]), self.HQp(-P[0], P[1], P[2]),
+                              self.HQp(-P[0], -P[1], P[2])]
+                    if any(self._same_point(Q, R) for Q in images for R in other_points_auto):
                         continue
                     other_points_auto.append(P)
                 rational_points[l] = list(Set(rational_points_auto))
