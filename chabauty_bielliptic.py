@@ -1,0 +1,2503 @@
+r"""
+Rational points on bielliptic genus 2 curves
+
+This module computes the set `X(\QQ)` of rational points on a genus `2` curve
+
+.. MATH::
+
+    X:\ y^2 = f(x) = a_6 x^6 + a_4 x^4 + a_2 x^2 + a_0, \qquad a_i \in \ZZ.
+
+The curve `X` maps to the two elliptic curves
+
+.. MATH::
+
+    E_1:\ y^2 = x^3 + a_4 x^2 + a_2 a_6 x + a_0 a_6^2, \qquad
+    E_2:\ y^2 = x^3 + a_2 x^2 + a_0 a_4 x + a_0^2 a_6
+
+by `\phi_1(x, y) = (a_6 x^2, a_6 y)` and `\phi_2(x, y) = (a_0/x^2, a_0 y/x^3)`.
+
+Two methods are available. Choose one with the argument ``method`` of
+:class:`ChabautyBielliptic`:
+
+- ``method="elliptic_curve_chabauty"`` gives an
+  :class:`EllipticChabautyBielliptic` object (Flynn and Wetherell [FW1999]_).
+  Every rational point of `X` gives a point with rational first coordinate on
+  an auxiliary elliptic curve `W` over a number field `K`. When `W(K)` has
+  rank smaller than `[K:\QQ]`, these points are found with `p`-adic power
+  series and Strassmann's theorem.
+
+- ``method="quadratic_chabauty"`` gives a
+  :class:`QuadraticChabautyBielliptic` object (Bianchi and Padurariu
+  [BP2024]_). When `E_1(\QQ)` and `E_2(\QQ)` have rank `1`, it computes the
+  `p`-adic points of `X` where a quadratic Chabauty function takes its values
+  in a finite set `\Omega`.
+
+With both methods, ``solve()`` first checks whether `E_1(\QQ)` or `E_2(\QQ)`
+has rank `0`. In that case `X(\QQ)` is the preimage of finitely many torsion
+points, and no `p`-adic computation is needed.
+
+``solve()`` returns two lists. The first one contains rational points of `X`.
+When the second list is empty, the first list is the whole set `X(\QQ)`.
+
+This file is plain Python that imports from ``sage.all``. In Sage, use
+``load("chabauty_bielliptic.py")`` or
+``from chabauty_bielliptic import ChabautyBielliptic``.
+
+EXAMPLES:
+
+The curve of [FW1999]_, Example 3.1::
+
+    sage: R.<x> = QQ[]
+    sage: H = HyperellipticCurve(x^6 + x^2 + 1)
+    sage: C = ChabautyBielliptic(H, method="elliptic_curve_chabauty")
+    sage: C
+    Elliptic curve Chabauty (Flynn-Wetherell) on Hyperelliptic Curve over Rational Field defined by y^2 = x^6 + x^2 + 1
+    sage: points, unresolved = C.solve()    # long time
+    sage: points                             # long time
+    [(-1/2 : -9/8 : 1),
+     (-1/2 : 9/8 : 1),
+     (0 : -1 : 1),
+     (0 : 1 : 1),
+     (1/2 : -9/8 : 1),
+     (1/2 : 9/8 : 1),
+     (1 : -1 : 0),
+     (1 : 1 : 0)]
+    sage: unresolved                         # long time
+    []
+
+A curve where `E_1(\QQ)` has rank `0`, so that no Chabauty computation is
+needed::
+
+    sage: H = HyperellipticCurve(x^6 + 1)
+    sage: C = ChabautyBielliptic(H, method="quadratic_chabauty")
+    sage: C.ranks()
+    (0, 0)
+    sage: C.solve()
+    ([(0 : -1 : 1), (0 : 1 : 1), (1 : -1 : 0), (1 : 1 : 0)], [])
+
+REFERENCES:
+
+.. [FW1999] E. V. Flynn and J. L. Wetherell, *Finding rational points on
+   bielliptic genus 2 curves*, Manuscripta Math. 100 (1999), 519--533.
+
+.. [BP2024] F. Bianchi and O. Padurariu, *Rational points on rank 2 genus 2
+   bielliptic curves in the LMFDB*, LuCaNT: LMFDB, Computation, and Number
+   Theory, Contemp. Math. 796 (2024), 215--242.
+
+.. [Bia2020] F. Bianchi, *Quadratic Chabauty for (bi)elliptic curves and
+   Kim's conjecture*, Algebra Number Theory 14 (2020), 2369--2416.
+
+.. [BD2018] J. S. Balakrishnan and N. Dogra, *Quadratic Chabauty and rational
+   points I: p-adic heights*, Duke Math. J. 167 (2018), 1981--2038.
+
+The quadratic Chabauty part follows the code of F. Bianchi,
+https://github.com/bianchifrancesca/QC_bielliptic .
+"""
+
+import itertools
+import warnings
+from pathlib import Path
+
+from sage.all import (QQ, ZZ, RR, GF, Qp, Qq, O, Infinity, Integer,
+                      EllipticCurve, HyperellipticCurve, KodairaSymbol,
+                      LaurentSeriesRing, NumberField, PolynomialRing,
+                      PowerSeriesRing, algdep, ceil, floor, genus2reduction,
+                      log, pari, prime_range)
+from sage.rings.padics.padic_generic import pAdicGeneric
+
+
+# ======================================================================
+# Small helpers
+# ======================================================================
+
+def _unique(seq):
+    r"""
+    Return the elements of ``seq`` without repetitions, in their first order.
+
+    Two elements count as equal when ``==`` says so. This is the right notion
+    for `p`-adic numbers, whose hash values may differ even when they are
+    equal up to the working precision.
+
+    EXAMPLES::
+
+        sage: _unique([3, 1, 3, 2, 1])
+        [3, 1, 2]
+    """
+    out = []
+    for a in seq:
+        if not any(a == b for b in out):
+            out.append(a)
+    return out
+
+
+def _same_point(P, Q):
+    r"""
+    Return ``True`` if the points ``P`` and ``Q`` of a curve `y^2 = f(x)` (over
+    `\QQ` or `\QQ_p`) are equal, comparing their normalised coordinates.
+
+    For `p`-adic points, equality is up to the precision of the coordinates.
+    This does not use ``==`` of points, which is not reliable for `p`-adic
+    coordinates: it can say that two points with the same coordinates are
+    different.
+
+    EXAMPLES::
+
+        sage: R.<x> = QQ[]
+        sage: HQp = HyperellipticCurve(x^6 + x^2 + 1).change_ring(Qp(5, 10))
+        sage: P = HQp(1/2, 9/8)
+        sage: Q = HQp.point([P[0] + O(5^3), P[1], 1], check=False)
+        sage: _same_point(P, Q), _same_point(P, HQp(1/2, -9/8))
+        (True, False)
+    """
+    if (P[2] == 0) != (Q[2] == 0):
+        return False
+    if P[2] == 0:
+        return P[1] / P[0]**3 == Q[1] / Q[0]**3
+    return P[0] / P[2] == Q[0] / Q[2] and P[1] / P[2]**3 == Q[1] / Q[2]**3
+
+
+def _point_key(P):
+    r"""
+    Return a key for the point ``P`` of a curve `y^2 = f(x)` over `\QQ` or
+    `\QQ_p`: points that are equal have the same key.
+
+    For a rational point the key is given by its normalised coordinates. For a
+    `p`-adic point it is its reduction modulo `p`, or ``None`` if the
+    precision of ``P`` is too small to compute it.
+
+    EXAMPLES::
+
+        sage: R.<x> = QQ[]
+        sage: H = HyperellipticCurve(x^6 + x^2 + 1)
+        sage: _point_key(H(1/2, 9/8)), _point_key(H(1, -1, 0))
+        ((1/2, 9/8), ('infinity', -1))
+        sage: HQp = H.change_ring(Qp(5, 10))
+        sage: _point_key(HQp(1/2, 9/8)), _point_key(HQp(1/5, HQp.lift_x(1/5)[1]))
+        ((3, 3), ('infinity', 1))
+    """
+    x, y, z = P[0], P[1], P[2]
+    if not isinstance(x.parent(), pAdicGeneric):
+        if z == 0:
+            return ("infinity", y / x**3)
+        return (x / z, y / z**3)
+    try:
+        if z == 0:
+            return ("infinity", (y / x**3).residue())
+        x, y = x / z, y / z**3
+        if x.valuation() < 0:
+            # P reduces to a point at infinity
+            return ("infinity", (y / x**3).residue())
+        return (x.residue(), y.residue())
+    except (ValueError, ArithmeticError, TypeError, ZeroDivisionError):
+        # not enough precision to reduce P
+        return None
+
+
+class _PointSet:
+    r"""
+    A set of points of a curve `y^2 = f(x)` over `\QQ` or `\QQ_p`, where two
+    points are the same if :func:`_same_point` says so.
+
+    A new point is compared only with the points that have the same
+    :func:`_point_key`. Quadratic Chabauty can find thousands of `p`-adic
+    points, and comparing every pair of them takes minutes.
+
+    EXAMPLES::
+
+        sage: R.<x> = QQ[]
+        sage: H = HyperellipticCurve(x^6 + x^2 + 1)
+        sage: S = _PointSet()
+        sage: S.add(H(0, 1))
+        sage: H(0, 1) in S, H(0, -1) in S
+        (True, False)
+    """
+    def __init__(self):
+        self._buckets = {}
+        self._points = []
+
+    def __contains__(self, P):
+        key = _point_key(P)
+        if key is None:
+            candidates = self._points
+        else:
+            candidates = self._buckets.get(key, []) + self._buckets.get(None, [])
+        return any(_same_point(P, Q) for Q in candidates)
+
+    def add(self, P):
+        self._buckets.setdefault(_point_key(P), []).append(P)
+        self._points.append(P)
+
+
+def _unique_points(points):
+    r"""
+    Return the points without repetitions, in their first order.
+
+    EXAMPLES::
+
+        sage: R.<x> = QQ[]
+        sage: H = HyperellipticCurve(x^6 + x^2 + 1)
+        sage: _unique_points([H(0, 1), H(1, 1, 0), H(0, 1)])
+        [(0 : 1 : 1), (1 : 1 : 0)]
+    """
+    seen = _PointSet()
+    out = []
+    for P in points:
+        if P not in seen:
+            seen.add(P)
+            out.append(P)
+    return out
+
+
+def _valuation(c, q):
+    r"""
+    Return the `q`-adic valuation of ``c``, a rational number or an element of
+    `\QQ_q`.
+
+    EXAMPLES::
+
+        sage: _valuation(QQ(18), 3), _valuation(Qp(3, 10)(18), 3), _valuation(0, 3)
+        (2, 2, +Infinity)
+    """
+    if isinstance(c.parent() if hasattr(c, "parent") else None, pAdicGeneric):
+        return c.valuation()
+    return QQ(c).valuation(q)
+
+
+def _strassmann_bound(coefficients, tail_valuation):
+    r"""
+    Return the bound of Strassmann's theorem for a `p`-adic power series.
+
+    Let `\theta(n) = \sum_k c_k n^k` with `c_k \in \ZZ_p` and `c_k \to 0`.
+    Strassmann's theorem says that `\theta` has at most `\ell` zeros in
+    `\ZZ_p`, counted with multiplicity, where `\ell` is the largest index with
+    `v(c_\ell) = \min_k v(c_k)`.
+
+    INPUT:
+
+    - ``coefficients`` -- the `p`-adic numbers `c_0, \dots, c_M`, with their
+      precision
+    - ``tail_valuation`` -- a lower bound for `v(c_k)` for all `k > M`
+
+    OUTPUT: the integer `\ell`, or ``None`` when the known precision does not
+    determine it.
+
+    EXAMPLES::
+
+        sage: K = Qp(5, 10)
+        sage: _strassmann_bound([K(5), K(1), K(25)], 3)
+        1
+        sage: _strassmann_bound([K(0), K(0), K(5), K(5)], 2)
+        3
+        sage: _strassmann_bound([K(25), K(25)], 2) is None
+        True
+        sage: _strassmann_bound([K(0).add_bigoh(3), K(0).add_bigoh(4)], 5) is None
+        True
+    """
+    prec = min(c.precision_absolute() for c in coefficients)
+    vals = [Infinity if c.is_zero() else c.valuation() for c in coefficients]
+    vmin = min(vals)
+    if vmin >= prec or vmin >= tail_valuation:
+        return None
+    return max(k for k, v in enumerate(vals) if v == vmin)
+
+
+def _independent_points(E, points, tol=1e-8):
+    r"""
+    Return a maximal subset of ``points`` that is linearly independent in
+    `E(K)/E(K)_{\mathrm{tors}}`.
+
+    The test uses the determinant of the canonical height pairing matrix, so
+    it is numerical. The points of small height are tried first.
+
+    EXAMPLES::
+
+        sage: E = EllipticCurve("389a1")
+        sage: P, Q = E.gens()
+        sage: _independent_points(E, [2*P, P, P + Q, E(0)]) == [P, P + Q]
+        True
+    """
+    pts = [P for P in points if not P.is_zero() and P.has_infinite_order()]
+    pts.sort(key=lambda P: P.height())
+    basis = []
+    for P in pts:
+        M = E.height_pairing_matrix(basis + [P])
+        scale = 1
+        for i in range(M.nrows()):
+            scale *= M[i, i]
+        if M.determinant() > tol * scale:
+            basis.append(P)
+    return basis
+
+
+# ----------------------------------------------------------------------
+# 2-descent over number fields
+# ----------------------------------------------------------------------
+#
+# In Sage 10.10 (with PARI 2.17), ``E.gens()``, ``E.rank()`` and
+# ``E.simon_two_descent()`` stop with "an error occurred while running Simon's
+# 2-descent program" for many curves over number fields with a rational
+# 2-torsion point. The reason is one line of Denis Simon's script ``ell.gp``:
+# ``ellchangepoint`` receives points written as ``[x, y, 1]``, which PARI 2.17
+# refuses. The functions below read the script from the Sage installation,
+# correct this line, and define the corrected function under a new name,
+# ``bnfellrank_fixed``. (Sage reads ``ell.gp`` again at every call of its own
+# wrapper, so the corrected function needs a name of its own.)
+
+_SIMON_PATCHED = [False]
+
+
+def _load_patched_simon():
+    r"""
+    Load Simon's 2-descent scripts into PARI and define ``bnfellrank_fixed``.
+
+    EXAMPLES::
+
+        sage: _load_patched_simon()
+        sage: pari("type(bnfellrank_fixed)")
+        "t_CLOSURE"
+    """
+    if _SIMON_PATCHED[0]:
+        return
+    from sage.env import SAGE_EXTCODE
+    simon_dir = Path(SAGE_EXTCODE) / 'pari' / 'simon'
+    for name in ("ellQ.gp", "ell.gp", "qfsolve.gp", "resultant3.gp"):
+        pari.read(str(simon_dir / name))
+    src = (simon_dir / 'ell.gp').read_text()
+    start = src.index('{bnfellrank(bnf,ell,help=[],bigflag=1,flag3=1) =')
+    end = src.index('\n}', start) + 2
+    body = src[start:end].replace('{bnfellrank(', '{bnfellrank_fixed(', 1)
+    old = 'rang[3] = ellchangepoint(rang[3],ellinverturst(urst));'
+    new = ('rang[3] = ellchangepoint(apply(P->if(#P==3,if(P[3]==0,[0],'
+           '[P[1]/P[3],P[2]/P[3]]),P),rang[3]),ellinverturst(urst));')
+    if old not in body:
+        raise RuntimeError("unexpected version of Simon's script ell.gp")
+    pari(body.replace(old, new))
+    _SIMON_PATCHED[0] = True
+
+
+def _simon_two_descent_nf(E, lim1=2, lim3=4, limtriv=2, maxprob=20,
+                          limbigprime=30, known_points=()):
+    r"""
+    Run Simon's 2-descent on an elliptic curve over a number field.
+
+    This is Sage's ``simon_two_descent`` with the correction described above.
+
+    OUTPUT: a triple ``(lower, selmer, points)``: a lower bound for the rank,
+    an upper bound for the dimension of the 2-Selmer group (so the rank is at
+    most ``selmer - E.two_torsion_rank()``) and a list of points of infinite
+    order.
+
+    EXAMPLES:
+
+    The curve `E_1^a` of [FW1999]_, Example 3.1, where ``E.gens()`` fails in
+    Sage 10.10::
+
+        sage: R.<t> = QQ[]
+        sage: K.<alpha> = NumberField(t^3 + t + 1)
+        sage: E = EllipticCurve(K, [0, alpha, 0, alpha^2 + 1, 0])
+        sage: lower, selmer, points = _simon_two_descent_nf(E)
+        sage: lower, selmer - E.two_torsion_rank()
+        (1, 1)
+        sage: all(P.has_infinite_order() for P in points)
+        True
+    """
+    from sage.misc.randstate import current_randstate
+    from sage.structure.parent_gens import localvars
+    _load_patched_simon()
+    K_orig = E.base_ring()
+    K = K_orig.absolute_field('a')
+    y = K.gen()
+    from_K, to_K = K.structure()
+    EK = E.change_ring(to_K)
+    known = [EK([to_K(c) for c in P.xy()]) for P in known_points]
+    with localvars(K.polynomial().parent(), 'y'):
+        K_pari = pari.bnfinit(K.polynomial(), 1)
+    current_randstate().set_seed_pari()
+    pari('DEBUGLEVEL_ell=0; LIM1=%s; LIM3=%s; LIMTRIV=%s; MAXPROB=%s; LIMBIGPRIME=%s;'
+         % (lim1, lim3, limtriv, maxprob, limbigprime))
+    lower, upper, pts = pari("bnfellrank_fixed")(K_pari, EK, known).sage(locals={'y': y})
+    points = [E([from_K(c) for c in P]) for P in pts if len(P) == 2]
+    return ZZ(lower), ZZ(upper), [P for P in points if P.has_infinite_order()]
+
+
+# ======================================================================
+# The base class
+# ======================================================================
+
+class ChabautyBielliptic:
+    r"""
+    Rational points on the bielliptic genus `2` curve
+    `X: y^2 = a_6 x^6 + a_4 x^4 + a_2 x^2 + a_0`.
+
+    ``ChabautyBielliptic(H, method=...)`` returns an object of the subclass
+    that implements the chosen method:
+
+    - ``method="elliptic_curve_chabauty"``: :class:`EllipticChabautyBielliptic`
+    - ``method="quadratic_chabauty"``: :class:`QuadraticChabautyBielliptic`
+
+    The other arguments are passed to the subclass; see its documentation.
+    The subclasses can also be created directly.
+
+    This class holds what both methods share: the elliptic curves `E_1`,
+    `E_2` and the maps `\phi_1`, `\phi_2`, their Mordell--Weil groups over
+    `\QQ`, a search for small points, and the case where `E_1(\QQ)` or
+    `E_2(\QQ)` has rank `0`.
+
+    INPUT:
+
+    - ``H`` -- a hyperelliptic curve `y^2 = f(x)` over `\QQ`, with `f` of
+      degree `6`, squarefree, even and with integer coefficients
+    - ``method`` -- ``"elliptic_curve_chabauty"`` or ``"quadratic_chabauty"``
+    - ``up_to_auto`` -- boolean (default: ``False``); if ``True``, ``solve()``
+      returns the points up to the automorphisms `(x, y) \mapsto (\pm x, \pm y)`
+    - ``verbose`` -- boolean (default: ``False``); if ``True``, print what the
+      computation does
+
+    EXAMPLES::
+
+        sage: R.<x> = QQ[]
+        sage: H = HyperellipticCurve(x^6 - 2*x^4 - 7*x^2 + 4)
+        sage: C = ChabautyBielliptic(H, method="quadratic_chabauty")
+        sage: isinstance(C, QuadraticChabautyBielliptic)
+        True
+        sage: C.E1
+        Elliptic Curve defined by y^2 = x^3 - 2*x^2 - 7*x + 4 over Rational Field
+        sage: C.E2
+        Elliptic Curve defined by y^2 = x^3 - 7*x^2 - 8*x + 16 over Rational Field
+        sage: C.ranks()
+        (1, 1)
+
+    The input is checked::
+
+        sage: ChabautyBielliptic(HyperellipticCurve(x^6 + x^3 + 1), method="quadratic_chabauty")
+        Traceback (most recent call last):
+        ...
+        ValueError: f must be even: y^2 = a6*x^6 + a4*x^4 + a2*x^2 + a0
+        sage: ChabautyBielliptic(H)
+        Traceback (most recent call last):
+        ...
+        ValueError: choose a method: method="elliptic_curve_chabauty" or method="quadratic_chabauty"
+    """
+
+    # filled in at the end of the module
+    _methods = {}
+
+    def __new__(cls, H, *args, **kwds):
+        if cls is ChabautyBielliptic:
+            method = kwds.get("method")
+            if method is None:
+                raise ValueError('choose a method: method="elliptic_curve_chabauty" '
+                                 'or method="quadratic_chabauty"')
+            if method not in ChabautyBielliptic._methods:
+                raise ValueError('unknown method %r; use "elliptic_curve_chabauty" '
+                                 'or "quadratic_chabauty"' % (method,))
+            cls = ChabautyBielliptic._methods[method]
+        return object.__new__(cls)
+
+    def __init__(self, H, method=None, up_to_auto=False, verbose=False):
+        if method is not None and not isinstance(self, ChabautyBielliptic._methods.get(method, ())):
+            raise ValueError("method %r does not match the class %s"
+                             % (method, type(self).__name__))
+        f, h = H.hyperelliptic_polynomials()
+        if H.base_ring() is not QQ or h != 0:
+            raise ValueError("H must be given by y^2 = f(x) over QQ")
+        if f.degree() != 6:
+            raise ValueError("f must have degree 6")
+        if any(f[i] != 0 for i in (1, 3, 5)):
+            raise ValueError("f must be even: y^2 = a6*x^6 + a4*x^4 + a2*x^2 + a0")
+        if any(c not in ZZ for c in f.coefficients()):
+            raise ValueError("the coefficients of f must be integers")
+        if not f.is_squarefree():
+            raise ValueError("f must be squarefree")
+        self.H = H
+        self.f = f
+        self.a0, self.a2, self.a4, self.a6 = [ZZ(f[i]) for i in (0, 2, 4, 6)]
+        a0, a2, a4, a6 = self.a0, self.a2, self.a4, self.a6
+        self.E1 = EllipticCurve([0, a4, 0, a2 * a6, a0 * a6**2])
+        self.E2 = EllipticCurve([0, a2, 0, a0 * a4, a0**2 * a6])
+        self.up_to_auto = bool(up_to_auto)
+        self.verbose = bool(verbose)
+        self._cache = {}
+
+    _name = "Chabauty"
+
+    def __repr__(self):
+        return "%s on %s" % (self._name, self.H)
+
+    def _print(self, *args):
+        if self.verbose:
+            print(*args)
+
+    # ------------------------------------------------------------------
+    # The maps to E1 and E2
+    # ------------------------------------------------------------------
+
+    def phi1(self, P):
+        r"""
+        Return the image of the rational point ``P`` of `X` under
+        `\phi_1(x, y) = (a_6 x^2, a_6 y)`.
+
+        EXAMPLES::
+
+            sage: R.<x> = QQ[]
+            sage: C = ChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), method="quadratic_chabauty")
+            sage: C.phi1(C.H(1/2, 9/8)), C.phi1(C.H(1, 1, 0))
+            ((1/4 : 9/8 : 1), (0 : 1 : 0))
+        """
+        if P[2] == 0:
+            return self.E1(0)
+        x, y = P[0] / P[2], P[1] / P[2]**3
+        return self.E1(self.a6 * x**2, self.a6 * y)
+
+    def phi2(self, P):
+        r"""
+        Return the image of the rational point ``P`` of `X` under
+        `\phi_2(x, y) = (a_0/x^2, a_0 y/x^3)`.
+
+        EXAMPLES::
+
+            sage: R.<x> = QQ[]
+            sage: C = ChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), method="quadratic_chabauty")
+            sage: C.phi2(C.H(1/2, 9/8)), C.phi2(C.H(1, 1, 0)), C.phi2(C.H(0, 1))
+            ((4 : 9 : 1), (0 : 1 : 1), (0 : 1 : 0))
+        """
+        if P[2] == 0:
+            return self.E2(0, self.a0 * P[1] / P[0]**3)
+        x, y = P[0] / P[2], P[1] / P[2]**3
+        if x == 0:
+            return self.E2(0)
+        return self.E2(self.a0 / x**2, self.a0 * y / x**3)
+
+    def _points_with_u(self, i, u):
+        r"""
+        Return the rational points `P` of `X` whose image `\phi_i(P)` has first
+        coordinate ``u`` (``u`` is a rational number or ``Infinity``).
+        """
+        H = self.H
+        if i == 1:
+            if u == Infinity:
+                return list(H.points_at_infinity())
+            s2 = QQ(u) / self.a6
+        else:
+            if u == Infinity:
+                return list(H.lift_x(QQ(0), all=True))
+            if u == 0:
+                return list(H.points_at_infinity())
+            s2 = self.a0 / QQ(u)
+        if not s2.is_square():
+            return []
+        s = s2.sqrt()
+        xs = [s, -s] if s != 0 else [s]
+        return [P for x in xs for P in H.lift_x(x, all=True)]
+
+    def _u(self, i, P):
+        r"""
+        Return the first coordinate of `\phi_i(P)`, or ``Infinity``.
+        """
+        R = self.phi1(P) if i == 1 else self.phi2(P)
+        return Infinity if R.is_zero() else R[0]
+
+    # ------------------------------------------------------------------
+    # Mordell-Weil groups over Q
+    # ------------------------------------------------------------------
+
+    def _mordell_weil_over_Q(self, i):
+        r"""
+        Return a dictionary with the rank, a basis of the free part (saturated),
+        generators of the torsion subgroup and all torsion points of `E_i(\QQ)`.
+        """
+        key = ("mw", i)
+        if key not in self._cache:
+            E = self.E1 if i == 1 else self.E2
+            try:
+                rank = E.rank()
+            except RuntimeError:
+                # analytic rank 0 or 1 is enough for a proof
+                rank = E.rank(only_use_mwrank=False)
+            gens = list(E.gens()) if rank > 0 else []
+            if len(gens) != rank:
+                raise RuntimeError("could not find generators of E%s(QQ)" % i)
+            T = E.torsion_subgroup()
+            self._cache[key] = {"rank": ZZ(rank),
+                                "gens": gens,
+                                "torsion_gens": [E(g) for g in T.gens()],
+                                "torsion": list(E.torsion_points())}
+        return self._cache[key]
+
+    def ranks(self):
+        r"""
+        Return the ranks of `E_1(\QQ)` and `E_2(\QQ)`.
+
+        EXAMPLES::
+
+            sage: R.<x> = QQ[]
+            sage: C = ChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), method="quadratic_chabauty")
+            sage: C.ranks()
+            (1, 1)
+        """
+        return (self._mordell_weil_over_Q(1)["rank"],
+                self._mordell_weil_over_Q(2)["rank"])
+
+    # ------------------------------------------------------------------
+    # Points
+    # ------------------------------------------------------------------
+
+    def search_points(self, bound=1000):
+        r"""
+        Return the rational points of `X` with `x = a/b`, `|a|, |b| \le`
+        ``bound``, and the rational points at infinity.
+
+        This uses PARI's ``hyperellratpoints``.
+
+        EXAMPLES::
+
+            sage: R.<x> = QQ[]
+            sage: C = ChabautyBielliptic(HyperellipticCurve(x^6 - 2*x^4 - 2*x^2 + 1), method="quadratic_chabauty")
+            sage: C.search_points()
+            [(-2 : -5 : 1),
+             (-2 : 5 : 1),
+             (-1/2 : -5/8 : 1),
+             (-1/2 : 5/8 : 1),
+             (0 : -1 : 1),
+             (0 : 1 : 1),
+             (1/2 : -5/8 : 1),
+             (1/2 : 5/8 : 1),
+             (1 : -1 : 0),
+             (1 : 1 : 0),
+             (2 : -5 : 1),
+             (2 : 5 : 1)]
+        """
+        key = ("search", bound)
+        if key not in self._cache:
+            pts = [self.H(QQ(P[0]), QQ(P[1]))
+                   for P in pari(self.f).hyperellratpoints(bound)]
+            pts += list(self.H.points_at_infinity())
+            pts = _unique_points(pts)
+            pts.sort()
+            self._cache[key] = pts
+        return list(self._cache[key])
+
+    @staticmethod
+    def _orbit(P):
+        r"""
+        Return the images of the point ``P`` under the automorphisms
+        `(x, y) \mapsto (\pm x, \pm y)`.
+        """
+        X = P.codomain()
+        K = X.base_ring()
+        # the coordinates below satisfy the equation of X, so the check of the
+        # point constructor (slow over Q_p) is not needed; the coordinates are
+        # coerced into K, since check=False does not do it
+        if P[2] == 0:
+            pts = [P, X.point([K(P[0]), K(-P[1]), K(0)], check=False)]
+        else:
+            x, y = K(P[0] / P[2]), K(P[1] / P[2]**3)
+            pts = [X.point([a, b, K(1)], check=False)
+                   for a, b in ((x, y), (x, -y), (-x, y), (-x, -y))]
+        return _unique_points(pts)
+
+    def _finalize(self, points):
+        r"""
+        Return ``points`` without repetitions and sorted: complete orbits under
+        the automorphisms or, if ``self.up_to_auto``, one point of each orbit
+        (the smallest one, if the points can be compared).
+        """
+        points = _unique_points(points)
+        if self.up_to_auto:
+            seen = _PointSet()
+            reps = []
+            for P in points:
+                if P in seen:
+                    continue
+                orbit = self._orbit(P)
+                for Q in orbit:
+                    seen.add(Q)
+                try:
+                    P = min(orbit)
+                except TypeError:
+                    pass
+                reps.append(P)
+            points = reps
+        else:
+            points = _unique_points([Q for P in points for Q in self._orbit(P)])
+        try:
+            points.sort()
+        except TypeError:
+            pass
+        return points
+
+    def _rank_zero_points(self):
+        r"""
+        If `E_1(\QQ)` or `E_2(\QQ)` has rank `0`, return ``(i, points)``, where
+        ``points`` is `X(\QQ)`, the preimage of `E_i(\QQ)_{\mathrm{tors}}`.
+        Otherwise return ``None``.
+        """
+        for i in (1, 2):
+            data = self._mordell_weil_over_Q(i)
+            if data["rank"] == 0:
+                points = []
+                for T in data["torsion"]:
+                    u = Infinity if T.is_zero() else T[0]
+                    points += self._points_with_u(i, u)
+                return i, points
+        return None
+
+    def solve(self):
+        r"""
+        Compute the rational points of `X`.
+
+        OUTPUT: a pair of lists. The first one contains rational points of `X`.
+        If the second one is empty, the first one is the whole set `X(\QQ)`.
+        What the second list contains depends on the method; see
+        :meth:`EllipticChabautyBielliptic.solve` and
+        :meth:`QuadraticChabautyBielliptic.solve`.
+
+        If `E_1(\QQ)` or `E_2(\QQ)` has rank `0`, `X(\QQ)` is the preimage of its
+        torsion subgroup, and the method is not used.
+
+        EXAMPLES:
+
+        Here `E_1: y^2 = x^3 + 1` has rank `0` and six torsion points, with first
+        coordinates `0, -1, 2` and `\infty`. Only `u = 0` and `u = \infty` are
+        of the form `a_6 x^2`::
+
+            sage: R.<x> = QQ[]
+            sage: C = ChabautyBielliptic(HyperellipticCurve(x^6 + 1), method="elliptic_curve_chabauty")
+            sage: C.ranks()
+            (0, 0)
+            sage: C.solve()
+            ([(0 : -1 : 1), (0 : 1 : 1), (1 : -1 : 0), (1 : 1 : 0)], [])
+        """
+        shortcut = self._rank_zero_points()
+        if shortcut is not None:
+            i, points = shortcut
+            self._print("E%s(QQ) has rank 0: X(QQ) is the preimage of the torsion points" % i)
+            return self._finalize(points), []
+        return self._solve()
+
+    def _solve(self):
+        raise NotImplementedError("use a subclass")
+
+
+# ======================================================================
+# Elliptic curve Chabauty (Flynn--Wetherell)
+# ======================================================================
+
+class EllipticChabautyBielliptic(ChabautyBielliptic):
+    r"""
+    Elliptic curve Chabauty for bielliptic genus `2` curves, following
+    Flynn and Wetherell [FW1999]_.
+
+    Let `E: v^2 = G(u)` be the quotient `E_1` (or `E_2`), with `G` a monic
+    cubic, and write `u = a_6 x^2` (or `u = a_0/x^2`). Let `R_1, \dots, R_m`
+    represent `E(\QQ)/2E(\QQ)`. For a root `\beta` of `G` let
+    `K = \QQ(\beta)` and `q(u) = G(u)/(u - \beta)`. If `P \in X(\QQ)` and
+    `\phi(P) \equiv R_i` modulo `2E(\QQ)`, then `u = u(\phi(P))` is the first
+    coordinate of a point of
+
+    .. MATH::
+
+        C_{i,\beta}:\ w^2 = c\, \delta_i\, u\, q(u), \qquad
+        \delta_i = u(R_i) - \beta,
+
+    over `K`, with `c = a_6` (or `a_0`) and the usual conventions for
+    `R_i = \infty` (`\delta_i = 1`) and `u(R_i) = \beta` (`\delta_i =
+    G'(\beta)`). See [FW1999]_, Lemmas 1.1 and 1.2. The code uses the monic
+    model `W_{i,\beta}: Y^2 = X^3 + g_2 X^2 + g_1 g_3 X` with `X = g_3 u` and
+    `g_3 = c\,\delta_i`.
+
+    For each class `i` one root `\beta` is enough. The class is *resolved*
+    when the points of `W_{i,\beta}(K)` with `u \in \QQ` are determined:
+
+    - if `W_{i,\beta}(K)` has rank `0`, from its torsion points;
+    - if it has rank `1` and `[K:\QQ] \in \{2, 3\}`, with the `p`-adic method of
+      [FW1999]_, Section 2: the points `S + nQ` of each coset are given by power
+      series in `n`, and Strassmann's theorem bounds the number of `n` with
+      `u(S + nQ) \in \QQ`. The bound is compared with the solutions found by a
+      search.
+
+    With ``use_both_quotients``, the classes that cannot come from a rational
+    point are removed first, using the other quotient ([FW1999]_, (1.17)).
+
+    INPUT:
+
+    - ``H`` -- a hyperelliptic curve `y^2 = a_6 x^6 + a_4 x^4 + a_2 x^2 + a_0`
+      over `\QQ`, with `a_i \in \ZZ`
+    - ``quotient`` -- ``"E1"`` (default) or ``"E2"``: the elliptic curve whose
+      classes are used
+    - ``primes`` -- list of primes for the `p`-adic step, or ``None`` (default)
+      to choose them automatically (at most five per curve)
+    - ``prec`` -- integer (default: ``12``); the `p`-adic precision of the
+      power series
+    - ``search_bound`` -- integer (default: ``20``); the points `T + kP` with
+      `|k| \le` ``search_bound`` are searched for solutions
+    - ``generators`` -- dictionary or ``None`` (default); generators of
+      `W(K)` modulo torsion for auxiliary curves where Sage cannot find them.
+      The keys are the pairs ``(class index, factor index)`` shown by
+      :meth:`auxiliary_curves`, the values are lists of points of the curve.
+      They are trusted to generate a subgroup of finite index; the code
+      saturates them.
+    - ``use_both_quotients`` -- boolean (default: ``True``)
+    - ``up_to_auto``, ``verbose`` -- see :class:`ChabautyBielliptic`
+
+    EXAMPLES:
+
+    [FW1999]_, Example 3.2. One root of `G` is rational and the other two are
+    in `\QQ(\sqrt{5})`::
+
+        sage: R.<x> = QQ[]
+        sage: H = HyperellipticCurve(x^6 - 2*x^4 - 2*x^2 + 1)
+        sage: C = EllipticChabautyBielliptic(H)
+        sage: [F["polynomial"] for F in C.factors()]
+        [u + 1, u^2 - 3*u + 1]
+        sage: points, unresolved = C.solve()   # long time
+        sage: len(points), unresolved          # long time
+        (12, [])
+
+    [FW1999]_, Example 3.3, where all auxiliary curves are defined over `\QQ`::
+
+        sage: H = HyperellipticCurve((x^2 + 1)*(x^2 - 3)*(x^2 + 7))
+        sage: EllipticChabautyBielliptic(H).solve()   # long time
+        ([(1 : -1 : 0), (1 : 1 : 0)], [])
+
+    The curve where the method fails in [FW1999]_, Section 3. One class stays
+    unresolved, because all its auxiliary curves have rank `1` over `\QQ`::
+
+        sage: H = HyperellipticCurve((x^2 + 1)*(x^2 + 3)*(x^2 + 7))
+        sage: points, unresolved = EllipticChabautyBielliptic(H).solve()   # long time
+        sage: points                                                       # long time
+        [(-1 : -8 : 1),
+         (-1 : 8 : 1),
+         (1 : -8 : 1),
+         (1 : -1 : 0),
+         (1 : 1 : 0),
+         (1 : 8 : 1)]
+        sage: len(unresolved)                                              # long time
+        1
+    """
+
+    _name = "Elliptic curve Chabauty (Flynn-Wetherell)"
+
+    def __init__(self, H, quotient="E1", primes=None, prec=12, search_bound=20,
+                 generators=None, use_both_quotients=True, up_to_auto=False,
+                 verbose=False, method=None):
+        ChabautyBielliptic.__init__(self, H, method=method, up_to_auto=up_to_auto,
+                                    verbose=verbose)
+        if quotient not in ("E1", "E2"):
+            raise ValueError('quotient must be "E1" or "E2"')
+        self.quotient = quotient
+        self._i = 1 if quotient == "E1" else 2
+        # the coefficients (A6, A4, A2, A0) such that the chosen quotient is
+        # v^2 = u^3 + A4 u^2 + A2 A6 u + A0 A6^2 and u = A6 * s^2
+        if self._i == 1:
+            self._A = (self.a6, self.a4, self.a2, self.a0)
+        else:
+            self._A = (self.a0, self.a2, self.a4, self.a6)
+        self.primes = None if primes is None else [ZZ(q) for q in primes]
+        self.prec = ZZ(prec)
+        self.search_bound = ZZ(search_bound)
+        self.generators = dict(generators) if generators else {}
+        self.use_both_quotients = bool(use_both_quotients)
+
+    # ------------------------------------------------------------------
+    # Step 1: the cubic, its factors and the classes of E(Q)/2E(Q)
+    # ------------------------------------------------------------------
+
+    def _cubic(self, which="main"):
+        r"""
+        Return the monic cubic `G` of the chosen quotient (``which="main"``) or
+        of the other one (``which="partner"``), as a polynomial in `u`.
+        """
+        A6, A4, A2, A0 = self._A
+        if which != "main":
+            A6, A4, A2, A0 = A0, A2, A4, A6
+        u = PolynomialRing(QQ, 'u').gen()
+        return u**3 + A4 * u**2 + A2 * A6 * u + A0 * A6**2
+
+    def factors(self):
+        r"""
+        Return the irreducible factors of the cubic `G` of the chosen quotient.
+
+        Each factor is a dictionary with the keys ``"polynomial"``, ``"degree"``,
+        ``"field"`` (`\QQ` or the number field it defines) and ``"root"`` (a
+        root `\beta` in that field).
+
+        EXAMPLES::
+
+            sage: R.<x> = QQ[]
+            sage: C = EllipticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1))
+            sage: F, = C.factors(); F["polynomial"], F["field"]
+            (u^3 + u + 1, Number Field in beta with defining polynomial u^3 + u + 1)
+        """
+        if "factors" not in self._cache:
+            out = []
+            for h, _ in self._cubic("main").factor():
+                if h.degree() == 1:
+                    K, beta = QQ, -h[0]
+                else:
+                    K = NumberField(h, 'beta')
+                    beta = K.gen()
+                out.append({"polynomial": h, "degree": h.degree(), "field": K,
+                            "root": beta})
+            out.sort(key=lambda F: F["degree"])
+            self._cache["factors"] = out
+        return self._cache["factors"]
+
+    @staticmethod
+    def _descent_component(R, beta, G, K):
+        r"""
+        Return the component at `\beta` of the 2-descent map
+        `R \mapsto u(R) - \beta \in K^*/K^{*2}`, with `u(\infty) - \beta = 1` and
+        `u(R) - \beta = G'(\beta)` when `u(R) = \beta`.
+        """
+        if R.is_zero():
+            return K(1)
+        if R[0] == beta:
+            return K(G.derivative()(beta))
+        return K(R[0] - beta)
+
+    def _two_coset_representatives(self, i):
+        r"""
+        Return representatives of `E_i(\QQ)/2E_i(\QQ)`.
+        """
+        data = self._mordell_weil_over_Q(i)
+        basis = list(data["gens"]) + [T for T in data["torsion_gens"] if T.order() % 2 == 0]
+        E = self.E1 if i == 1 else self.E2
+        reps = []
+        for eps in itertools.product((0, 1), repeat=len(basis)):
+            R = E(0)
+            for e, B in zip(eps, basis):
+                if e:
+                    R += B
+            reps.append(R)
+        return reps
+
+    def classes(self):
+        r"""
+        Return the classes of `E(\QQ)/2E(\QQ)` for the chosen quotient `E`.
+
+        Each class is a dictionary with the keys ``"representative"`` (a point
+        of `E(\QQ)`), ``"components"`` (its image under the 2-descent map, one
+        entry for each factor in :meth:`factors`), and ``"pruned"``. A class is
+        pruned when, by [FW1999]_ (1.17), no rational point of `X` can map to it.
+
+        EXAMPLES:
+
+        [FW1999]_, Example 3.1: two classes, none of them pruned::
+
+            sage: R.<x> = QQ[]
+            sage: C = EllipticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1))
+            sage: [(c["representative"], c["pruned"]) for c in C.classes()]
+            [((0 : 1 : 0), False), ((0 : 1 : 1), False)]
+        """
+        if "classes" in self._cache:
+            return self._cache["classes"]
+        i = self._i
+        A6, A4, A2, A0 = self._A
+        G, Gp = self._cubic("main"), self._cubic("partner")
+        factors = self.factors()
+        reps = self._two_coset_representatives(i)
+        comps = [[self._descent_component(R, F["root"], G, F["field"]) for F in factors]
+                 for R in reps]
+        if self.use_both_quotients:
+            preps = self._two_coset_representatives(3 - i)
+            # the roots of the other cubic are gamma = A0*A6/beta
+            pcomps = [[self._descent_component(Rp, A0 * A6 / F["root"], Gp, F["field"])
+                       for F in factors] for Rp in preps]
+        result = []
+        for R, comp in zip(reps, comps):
+            pruned = False
+            if self.use_both_quotients:
+                pruned = not any(all((-A0 * F["root"] * c * pc).is_square()
+                                     for F, c, pc in zip(factors, comp, pcomp))
+                                 for pcomp in pcomps)
+            result.append({"representative": R, "components": comp, "pruned": pruned})
+        self._cache["classes"] = result
+        return result
+
+    def _class_index(self, R):
+        r"""
+        Return the index in :meth:`classes` of the class of the point ``R`` of
+        `E(\QQ)`.
+        """
+        G = self._cubic("main")
+        factors = self.factors()
+        comp = [self._descent_component(R, F["root"], G, F["field"]) for F in factors]
+        for idx, C in enumerate(self.classes()):
+            if all((c * d).is_square() for c, d in zip(comp, C["components"])):
+                return idx
+        raise RuntimeError("the point %s is in no class of E(QQ)/2E(QQ)" % (R,))
+
+    # ------------------------------------------------------------------
+    # Step 2: the auxiliary curves
+    # ------------------------------------------------------------------
+
+    def _auxiliary_curve(self, R, F):
+        r"""
+        Return the monic model `W` of `C_{i,\beta}` for the class of ``R`` and
+        the factor ``F``, and the constant `g_3` with `u = X/g_3`.
+        """
+        K, beta = F["field"], F["root"]
+        A6, A4, A2, A0 = self._A
+        delta = self._descent_component(R, beta, self._cubic("main"), K)
+        g3 = K(A6 * delta)
+        g2 = g3 * (beta + A4)
+        g1 = g3 * (beta**2 + A4 * beta + A2 * A6)
+        return EllipticCurve(K, [0, g2, 0, g1 * g3, 0]), g3
+
+    def auxiliary_curves(self):
+        r"""
+        Return the auxiliary elliptic curves `W_{i,\beta}` for all classes `i`
+        and all factors of the cubic.
+
+        Each entry is a dictionary with the keys ``"key"`` (the pair
+        ``(class index, factor index)``, as used by the argument
+        ``generators``), ``"representative"``, ``"pruned"``, ``"field"``,
+        ``"curve"`` and ``"g3"``. A point `(X, Y)` of the curve gives
+        `u = X/g_3`.
+
+        EXAMPLES:
+
+        [FW1999]_, Example 3.1: the curves `E_1^a` and `E_2^a` of (3.1)::
+
+            sage: R.<x> = QQ[]
+            sage: C = EllipticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1))
+            sage: for c in C.auxiliary_curves():
+            ....:     print(c["key"], c["curve"].a_invariants(), c["g3"])
+            (0, 0) (0, beta, 0, beta^2 + 1, 0) 1
+            (1, 0) (0, -beta^2, 0, -beta, 0) -beta
+        """
+        out = []
+        for ci, C in enumerate(self.classes()):
+            for fi, F in enumerate(self.factors()):
+                W, g3 = self._auxiliary_curve(C["representative"], F)
+                out.append({"key": (ci, fi), "representative": C["representative"],
+                            "pruned": C["pruned"], "field": F["field"],
+                            "curve": W, "g3": g3})
+        return out
+
+    def _known_points_on(self, W, g3):
+        r"""
+        Return points of infinite order of `W` that come from the rational
+        points of `X` found by :meth:`search_points`.
+        """
+        pts = []
+        for P in self.search_points():
+            u = self._u(self._i, P)
+            if u == Infinity:
+                continue
+            pts += W.lift_x(g3 * u, all=True)
+        return [P for P in pts if P.has_infinite_order()]
+
+    # ------------------------------------------------------------------
+    # Step 3: Mordell-Weil groups over number fields
+    # ------------------------------------------------------------------
+
+    def _mordell_weil(self, W, key, known_points=()):
+        r"""
+        Return a dictionary with the keys ``"certified"``, ``"rank"``,
+        ``"gens"`` (a saturated basis modulo torsion), ``"torsion"`` and
+        ``"info"`` for the auxiliary curve ``W``.
+        """
+        K = W.base_ring()
+        torsion = list(W.torsion_points())
+        if key in self.generators:
+            gens = _independent_points(W, [W(P) for P in self.generators[key]])
+            if gens:
+                gens = list(W.saturation(gens)[0])
+            return {"certified": True, "rank": len(gens), "gens": gens,
+                    "torsion": torsion, "info": "generators given by the user"}
+        if K is QQ:
+            try:
+                rank = W.rank()
+            except RuntimeError:
+                return {"certified": False, "info": "mwrank could not determine the rank"}
+            gens = list(W.gens()) if rank > 0 else []
+            return {"certified": True, "rank": ZZ(rank), "gens": gens,
+                    "torsion": torsion, "info": "mwrank"}
+        upper = None
+        gens = []
+        for lim3 in (4, 7):
+            _, selmer, pts = _simon_two_descent_nf(W, lim3=lim3, known_points=known_points)
+            upper = selmer - W.two_torsion_rank()
+            gens = _independent_points(W, list(pts) + list(known_points))
+            if len(gens) == upper:
+                if gens:
+                    gens = list(W.saturation(gens)[0])
+                return {"certified": True, "rank": ZZ(upper), "gens": gens,
+                        "torsion": torsion, "info": "2-descent"}
+        return {"certified": False, "lower": len(gens), "upper": upper,
+                "info": "2-descent gives %s <= rank <= %s" % (len(gens), upper)}
+
+    # ------------------------------------------------------------------
+    # Step 4: rank 1 over a field of degree 2 or 3
+    # ------------------------------------------------------------------
+
+    def _known_solutions(self, W, g3, P, torsion):
+        r"""
+        Return the triples ``(t, j, u)`` such that `R = T_t + jP` has
+        `u(R) = X(R)/g_3 \in \QQ \cup \{\infty\}`, for `|j| \le` ``search_bound``.
+        """
+        B = self.search_bound
+        mult = {0: W(0)}
+        for j in range(1, B + 1):
+            mult[j] = mult[j - 1] + P
+            mult[-j] = -mult[j]
+        sols = []
+        for t, T in enumerate(torsion):
+            for j in range(-B, B + 1):
+                R = T + mult[j]
+                if R.is_zero():
+                    sols.append((t, j, Infinity))
+                    continue
+                u = R[0] / g3
+                if u in QQ:
+                    sols.append((t, j, QQ(u)))
+        return sols
+
+    def _chabauty_at_prime(self, W, g3, F, P, torsion, p, known):
+        r"""
+        Try to prove with the prime ``p`` that ``known`` contains all points of
+        `W(K)` with `u \in \QQ \cup \{\infty\}`. Here `W(K)` has rank `1`, ``P``
+        generates it modulo the torsion points ``torsion``, and `K` has degree
+        `d \in \{2, 3\}`.
+
+        OUTPUT: ``None`` if ``p`` does not satisfy the conditions (2.13) of
+        [FW1999]_; otherwise a dictionary with the keys ``"success"``, ``"p"``
+        and ``"cosets"`` (and ``"failure"`` when ``success`` is ``False``).
+
+        The steps are:
+
+        1. Scale `W` to a model `W'` with good reduction at `p`; `p` is inert in
+           `K`, so `K_p = \QQ_{p^d}` and `\ZZ_{p^d} = \ZZ_p[\beta]`.
+        2. Let `m` be the smallest positive integer with `m\tilde P \in
+           -\tilde T_0` for a torsion point `T_0`, and `Q = T_0 + mP`. Then `Q`
+           reduces to `\infty`, and every point of `W(K)` is `S + nQ` for a
+           unique `S = T + kP` with `-m/2 < k \le m/2` and `n \in \ZZ`. Only
+           `S = \infty` reduces to `\infty`.
+        3. If `u(S + nQ) \in \QQ`, then `u(\tilde S)` lies in `\GF{p}`; the other
+           cosets are dropped.
+        4. Write `c_0 X'(S + nQ)` (or `c_0^{-1}/X'(nQ)` for `S = \infty`), with
+           `c_0` the unit part of `u/X'`, as a power series in `n` with
+           coefficients in `\ZZ_{p^d}`, split it into its components in the
+           basis `1, \beta, \beta^2`, and apply Strassmann's theorem to the
+           components `1, \dots, d-1` (and, for `d = 3`, to `\theta^{(1)} +
+           c\theta^{(2)}` for `c = 1, \dots, p-1`).
+        5. Compare the smallest bound with the number of known solutions.
+           When `2S = 0` and `k = 0`, the series is even, so `n = 0` counts
+           twice. A coset and its negative have the same number of solutions,
+           so only one of them is computed.
+        """
+        K, h, d = F["field"], F["polynomial"], F["degree"]
+        if d < 2 or not h.change_ring(GF(p)).is_irreducible():
+            return None
+        PI = K.ideal(p)
+
+        def v(c):
+            return K(c).valuation(PI)
+
+        # 1. a model with good reduction at p
+        a2, a4 = W.a2(), W.a4()
+        ks = [floor(QQ(v(a4)) / 4)]
+        if a2 != 0:
+            ks.append(floor(QQ(v(a2)) / 2))
+        k0 = min(ks)
+        pk = K(p)**k0
+        a2s, a4s = a2 / pk**2, a4 / pk**4
+        if v(16 * a4s**2 * (a2s**2 - 4 * a4s)) != 0:
+            return None
+        Ws = EllipticCurve(K, [0, a2s, 0, a4s, 0])
+
+        def scale(R):
+            return Ws(0) if R.is_zero() else Ws(R[0] / pk**2, R[1] / pk**3)
+
+        A = pk**2 / g3                      # u = A * X'
+        c0 = A / K(p)**v(A)                 # the unit part of A
+        Fres = K.residue_field(PI)
+        Wt = EllipticCurve(Fres, [Fres(c) for c in Ws.a_invariants()])
+
+        def red(R):
+            R = scale(R)
+            if R.is_zero() or v(R[0]) < 0:
+                return Wt(0)
+            return Wt(Fres(R[0]), Fres(R[1]))
+
+        # 2. the period m and the point T0
+        Pt = red(P)
+        tors_t = [red(T) for T in torsion]
+        order = 1 if Pt.is_zero() else Pt.order()
+        jP = Wt(0)
+        m = t0 = None
+        for j in range(1, order + 1):
+            jP += Pt
+            if -jP in tors_t:
+                m, t0 = j, tors_t.index(-jP)
+                break
+        T0 = torsion[t0]
+        kmin, kmax = -((m - 1) // 2), m // 2
+        index = torsion.index
+        i_zero = next(t for t, T in enumerate(torsion) if T.is_zero())
+
+        def partner(key):
+            t, k = key
+            if m % 2 == 0 and k == m // 2:
+                return (index(T0 - torsion[t]), k)
+            return (index(-torsion[t]), -k)
+
+        # 3. the cosets whose reduction has u in GF(p)
+        multt = {0: Wt(0)}
+        for k in range(1, kmax + 1):
+            multt[k] = multt[k - 1] + Pt
+            multt[-k] = -multt[k]
+        c0t = Fres(c0)
+        relevant = {}
+        for t in range(len(torsion)):
+            for k in range(kmin, kmax + 1):
+                St = tors_t[t] + multt[k]
+                if St.is_zero():
+                    relevant[(t, k)] = True
+                else:
+                    ut = c0t * St[0]
+                    relevant[(t, k)] = (ut**p == ut)
+
+        # the known solutions, sorted by coset
+        known_n = {key: set() for key in relevant}
+        for t, j, _ in known:
+            k = (j - kmin) % m + kmin
+            n = (j - k) // m
+            key = (index(torsion[t] - n * T0), k)
+            if not relevant[key]:
+                raise RuntimeError("a known solution lies in a coset with "
+                                   "irrational reduction: this is a bug")
+            known_n[key].add(n)
+
+        # 4. power series
+        N = self.prec
+
+        def tail(k):
+            return k - QQ(k - 1) / (p - 1)
+
+        M = 0
+        while tail(M + 1) < N:
+            M += 1
+        Nw = N + ceil(QQ(M) / (p - 1)) + 5
+        L = Qq(p**d, Nw, modulus=h, names='b')
+        iota = K.hom([L.gen()], L)
+        Kb = L.base_ring()
+        WL = EllipticCurve(L, [iota(c) for c in Ws.a_invariants()])
+
+        def toL(R):
+            R = scale(R)
+            return WL(0) if R.is_zero() else WL(iota(R[0]), iota(R[1]))
+
+        PL = toL(P)
+        tors_L = [toL(T) for T in torsion]
+        QL = tors_L[t0] + m * PL
+        zQ = -QL[0] / QL[1]
+        if zQ.valuation() < 1:
+            raise RuntimeError("Q does not reduce to infinity: this is a bug")
+        FG = Ws.formal_group()
+        nlog = M + 2
+        while nlog - floor(RR(log(nlog) / log(p))) < Nw:
+            nlog += 1
+        lg = FG.log(prec=nlog)
+        logQ = sum(iota(c) * zQ**j for j, c in enumerate(lg.list()))
+        ex = lg.add_bigoh(M + 2).revert()
+        Rn = PowerSeriesRing(L, 'n')
+        n_ = Rn.gen()
+        zn = sum(iota(ex[j]) * logQ**j * n_**j for j in range(1, M + 1)).add_bigoh(M + 1)
+        Rz = PowerSeriesRing(L, 'z')
+        wL = Rz([iota(c) for c in FG.w(prec=M + 6).list()]).add_bigoh(M + 6)
+        w_over_z = wL.shift(-1)              # 1/X'
+        V = ~(wL.shift(-3))                  # z^3/w
+        a2L, c0L = iota(a2s), iota(c0)
+        multL = {0: WL(0)}
+        for k in range(1, kmax + 1):
+            multL[k] = multL[k - 1] + PL
+            multL[-k] = -multL[k]
+
+        def components(c):
+            prec = c.precision_absolute()
+            lst = c.polynomial().list()
+            return [(Kb(lst[j]) if j < len(lst) else Kb(0)).add_bigoh(prec) for j in range(d)]
+
+        cosets = []
+        done = set()
+        for key in sorted(relevant):
+            if not relevant[key] or key in done:
+                continue
+            done.add(key)
+            done.add(partner(key))
+            t, k = key
+            if key == (i_zero, 0):
+                theta = (~c0L) * w_over_z(zn)
+            else:
+                SL = tors_L[t] + multL[k]
+                x0, y0 = SL[0], SL[1]
+                U = (1 + y0 * wL) * ~(1 - x0 * w_over_z)
+                theta = c0L * ((U**2 - V).shift(-2) - a2L - x0)(zn)
+            comps = [components(theta[j]) for j in range(M + 1)]
+            series = [[c[e] for c in comps] for e in range(1, d)]
+            if d == 3:
+                series += [[c[1] + cc * c[2] for c in comps] for cc in range(1, p)]
+            bounds = [b for b in (_strassmann_bound(s, tail(M + 1)) for s in series)
+                      if b is not None]
+            bound = min(bounds) if bounds else None
+            even = (partner(key) == key and k == 0)
+            count = sum(2 if (even and n == 0) else 1 for n in known_n[key])
+            record = {"coset": (torsion[t], k), "bound": bound,
+                      "known": sorted(known_n[key])}
+            cosets.append(record)
+            if bound is not None and count > bound:
+                raise RuntimeError("more known solutions than the Strassmann bound "
+                                   "at p = %s: this is a bug" % p)
+            if bound is None or count < bound:
+                return {"success": False, "p": p, "cosets": cosets, "failure": record}
+        return {"success": True, "p": p, "cosets": cosets}
+
+    def _rank_one_chabauty(self, W, g3, F, P, torsion):
+        r"""
+        Find the points of `W(K)` with `u \in \QQ \cup \{\infty\}` when `W(K)`
+        has rank `1`, generated by ``P`` modulo ``torsion``, and `[K:\QQ] \in
+        \{2, 3\}`.
+
+        OUTPUT: a triple ``(success, u_values, attempts)``.
+        """
+        known = self._known_solutions(W, g3, P, torsion)
+        if self.primes is not None:
+            candidates = self.primes
+        else:
+            candidates = prime_range(3, 1000)
+        attempts = []
+        for p in candidates:
+            if self.primes is None and (len(attempts) >= 5 or p**F["degree"] > 10**6):
+                break
+            res = self._chabauty_at_prime(W, g3, F, P, torsion, p, known)
+            if res is None:
+                continue
+            attempts.append(res)
+            self._print("    p = %s: %s" % (p, "success" if res["success"] else
+                                            "failure at coset %s" % (res["failure"],)))
+            if res["success"]:
+                return True, _unique([u for _, _, u in known]), attempts
+        return False, None, attempts
+
+    # ------------------------------------------------------------------
+    # Putting it together
+    # ------------------------------------------------------------------
+
+    def _solve(self):
+        i = self._i
+        factors = self.factors()
+        u_values = []
+        unresolved = []
+        status = []
+        for ci, C in enumerate(self.classes()):
+            R = C["representative"]
+            if C["pruned"]:
+                self._print("class %s of %s: pruned with the other quotient" % (R, self.quotient))
+                status.append("pruned")
+                continue
+            reasons = []
+            resolved = False
+            for fi, F in enumerate(factors):
+                W, g3 = self._auxiliary_curve(R, F)
+                d = F["degree"]
+                self._print("class %s, factor %s: %s" % (R, F["polynomial"], W))
+                mw = self._mordell_weil(W, (ci, fi), self._known_points_on(W, g3))
+                where = "factor %s (degree %s)" % (F["polynomial"], d)
+                if not mw["certified"]:
+                    reasons.append("%s: %s" % (where, mw["info"]))
+                    continue
+                r = mw["rank"]
+                self._print("    rank %s" % r)
+                if r == 0:
+                    u_values += [Infinity] + [T[0] / g3 for T in mw["torsion"]
+                                              if not T.is_zero() and T[0] / g3 in QQ]
+                    resolved = True
+                    break
+                if r >= d:
+                    reasons.append("%s: rank %s is not smaller than the degree" % (where, r))
+                    continue
+                if r > 1:
+                    reasons.append("%s: rank %s over a cubic field is not implemented yet"
+                                   % (where, r))
+                    continue
+                ok, us, attempts = self._rank_one_chabauty(W, g3, F, mw["gens"][0],
+                                                           mw["torsion"])
+                if ok:
+                    u_values += us
+                    resolved = True
+                    break
+                if not attempts:
+                    reasons.append("%s: rank 1, but no suitable prime was found" % where)
+                for a in attempts:
+                    fail = a["failure"]
+                    reasons.append("%s: rank 1, at p = %s the coset %s + %s*P has Strassmann "
+                                   "bound %s but the known solutions are n = %s"
+                                   % (where, a["p"], fail["coset"][0], fail["coset"][1],
+                                      fail["bound"], fail["known"]))
+            status.append("resolved" if resolved else "unresolved")
+            if not resolved:
+                unresolved.append({"quotient": self.quotient, "class": R,
+                                   "reasons": reasons})
+        u_values = [QQ(u) if u != Infinity else u for u in u_values]
+        points = [P for u in _unique(u_values) for P in self._points_with_u(i, u)]
+        # consistency check with the small search
+        for P in self.search_points():
+            idx = self._class_index(self.phi1(P) if i == 1 else self.phi2(P))
+            if status[idx] == "pruned" or (status[idx] == "resolved"
+                                          and not any(_same_point(P, Q) for Q in points)):
+                raise RuntimeError("the rational point %s was not found: this is a bug" % (P,))
+        return self._finalize(points + self.search_points()), unresolved
+
+    def solve(self):
+        r"""
+        Compute the rational points of `X` with elliptic curve Chabauty.
+
+        OUTPUT: a pair ``(points, unresolved)``. ``points`` is a list of rational
+        points of `X`. ``unresolved`` lists the classes of `E(\QQ)/2E(\QQ)` that
+        the method could not handle; each entry is a dictionary with the keys
+        ``"quotient"``, ``"class"`` (a representative point) and ``"reasons"``
+        (one explanation for each root `\beta` that was tried). If
+        ``unresolved`` is empty, ``points`` is the whole set `X(\QQ)`.
+        Otherwise ``points`` contains the rational points of the resolved
+        classes and those found by :meth:`search_points`.
+
+        EXAMPLES::
+
+            sage: R.<x> = QQ[]
+            sage: C = EllipticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), up_to_auto=True)
+            sage: C.solve()    # long time
+            ([(-1/2 : -9/8 : 1), (0 : -1 : 1), (1 : -1 : 0)], [])
+        """
+        return ChabautyBielliptic.solve(self)
+
+
+# ======================================================================
+# Quadratic Chabauty (Bianchi--Padurariu)
+# ======================================================================
+
+class QuadraticChabautyBielliptic(ChabautyBielliptic):
+    r"""
+    Quadratic Chabauty for bielliptic genus `2` curves whose Jacobian has
+    rank `2`, following Bianchi and Padurariu [BP2024]_.
+
+    It needs `\mathrm{rank}\, E_1(\QQ) = \mathrm{rank}\, E_2(\QQ) = 1`. Let `p`
+    be a prime of good ordinary reduction for `E_1` and `E_2`. By [BP2024]_,
+    Theorem 2.4, the locally analytic function
+
+    .. MATH::
+
+        \rho(z) = \lambda_p(\phi_1(z)) - \lambda_p(\phi_2(z)) - 2\log(x(z))
+        - \alpha_1 \mathrm{Log}^2(\phi_1(z)) + \alpha_2 \mathrm{Log}^2(\phi_2(z))
+
+    takes its values on `X(\QQ)` in an explicit finite set `\Omega`. The code
+    computes `\rho` as a power series on each residue disc, and finds its
+    `p`-adic zeros of `\rho - \omega`, `\omega \in \Omega`, with the precision
+    analysis of [BP2024]_, Section 3.
+
+    The heights are computed on minimal models of `E_1` and `E_2`. The set
+    `\Omega` is shifted accordingly: for `\omega \in \Omega` of [BP2024]_, the
+    code uses `\omega + \sum_q (v_q(\delta_2) - v_q(\delta_1))/6 \cdot \log q`,
+    where `\delta_i` is the quotient of the discriminants of `E_i` and of its
+    minimal model.
+
+    INPUT:
+
+    - ``H`` -- a hyperelliptic curve `y^2 = a_6 x^6 + a_4 x^4 + a_2 x^2 + a_0`
+      over `\QQ`, with `a_i \in \ZZ`
+    - ``p`` -- a prime `p \ge 5` of good ordinary reduction for `E_1` and `E_2`,
+      or ``None`` (default) for the smallest such prime
+    - ``prec`` -- integer (default: ``20``); the `p`-adic working precision
+    - ``Omega`` -- list or ``None`` (default); the set `\Omega` (for the
+      minimal models). If ``None``, a finite set containing it is computed.
+    - ``potential_good_primes`` -- boolean (default: ``True``); if ``True`` and
+      `X` has potential good reduction at `q`, use one value at `q`
+      ([BP2024]_, Proposition 2.6). This value comes from a point of
+      `X(\QQ_q)`; if no such point is found, the general set of
+      [BP2024]_, Theorem 2.4 (c) is used.
+    - ``omega_info`` -- boolean (default: ``False``); if ``True``, the output of
+      :meth:`solve` is split according to the elements of `\Omega`
+    - ``up_to_auto``, ``verbose`` -- see :class:`ChabautyBielliptic`
+
+    EXAMPLES:
+
+    The curve with LMFDB label 322624.b.322624.1, from the table in [BP2024]_,
+    Section 4.5. It has 8 rational points. [BP2024]_ prove this with
+    quadratic Chabauty alone at `p = 3`; Sage's `p`-adic sigma function needs
+    `p \ge 5`, and at `p = 7` some `p`-adic points remain, which would need the
+    Mordell--Weil sieve::
+
+        sage: R.<x> = QQ[]
+        sage: H = HyperellipticCurve(x^6 - 2*x^4 - 7*x^2 + 4)
+        sage: C = QuadraticChabautyBielliptic(H, prec=15)
+        sage: C.p
+        7
+        sage: rational_points, other_points = C.solve()    # long time
+        sage: rational_points                               # long time
+        [(-9/4 : -439/64 : 1),
+         (-9/4 : 439/64 : 1),
+         (0 : -2 : 1),
+         (0 : 2 : 1),
+         (1 : -1 : 0),
+         (1 : 1 : 0),
+         (9/4 : -439/64 : 1),
+         (9/4 : 439/64 : 1)]
+        sage: len(other_points)                             # long time
+        20
+
+    [FW1999]_, Example 3.2, which is also solved by elliptic Chabauty (see
+    :class:`EllipticChabautyBielliptic`), with the same 12 points::
+
+        sage: H = HyperellipticCurve(x^6 - 2*x^4 - 2*x^2 + 1)
+        sage: C = QuadraticChabautyBielliptic(H, prec=15)
+        sage: rational_points, other_points = C.solve()
+        sage: C.p, len(rational_points), len(other_points)
+        (7, 12, 88)
+
+    A curve where `E_2` is not minimal at `3`::
+
+        sage: H = HyperellipticCurve(x^6 + 6*x^4 - 18*x^2 + 81)
+        sage: C = QuadraticChabautyBielliptic(H, prec=15, up_to_auto=True)
+        sage: rational_points, other_points = C.solve()    # long time
+        sage: rational_points                               # long time
+        [(-9/2 : -819/8 : 1), (-2 : -13 : 1), (0 : -9 : 1), (1 : -1 : 0)]
+        sage: len(C.Omega), len(other_points)               # long time
+        (126, 644)
+    """
+
+    _name = "Quadratic Chabauty (Bianchi-Padurariu)"
+
+    def __init__(self, H, p=None, prec=20, Omega=None, potential_good_primes=True,
+                 omega_info=False, up_to_auto=False, verbose=False, method=None):
+        ChabautyBielliptic.__init__(self, H, method=method, up_to_auto=up_to_auto,
+                                    verbose=verbose)
+        self.prec = ZZ(prec)
+        self.potential_good_primes = bool(potential_good_primes)
+        self.omega_info = bool(omega_info)
+        self._Omega_input = None if Omega is None else list(Omega)
+        if p is None:
+            p = self._choose_prime()
+        p = ZZ(p)
+        if not p.is_prime() or p < 5:
+            raise ValueError("p must be a prime number >= 5")
+        if not (self.E1.has_good_reduction(p) and self.E2.has_good_reduction(p)):
+            raise ValueError("E1 and E2 must have good reduction at p = %s" % p)
+        if not (self.E1.is_ordinary(p) and self.E2.is_ordinary(p)):
+            raise ValueError("E1 and E2 must be ordinary at p = %s" % p)
+        self.p = p
+        self.Qp = Qp(p, self.prec)
+        self.Fp = GF(p)
+        self.Hp = H.change_ring(self.Fp)
+        self.HQp = H.change_ring(self.Qp)
+
+    def _choose_prime(self):
+        r"""
+        Return the smallest prime `p \ge 5` of good ordinary reduction for `E_1`
+        and `E_2`.
+
+        EXAMPLES::
+
+            sage: R.<x> = QQ[]
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 - 2*x^4 - 7*x^2 + 4))
+            sage: C.p
+            7
+        """
+        for p in prime_range(5, 10**4):
+            if all(E.has_good_reduction(p) and E.is_ordinary(p) for E in (self.E1, self.E2)):
+                return p
+        raise ValueError("no suitable prime p < 10^4")
+
+    # ------------------------------------------------------------------
+    # Small helpers
+    # ------------------------------------------------------------------
+
+    def _adjusted_prec_log(self, n):
+        r"""
+        Return a `t`-adic precision for which the formal group logarithm of an
+        elliptic curve is correct modulo `p^n` (see [BP2024]_, Section 3 and
+        the proof of Proposition 3.11 of [BBCF+19]).
+        """
+        p = self.p
+        if n <= p**p - p:
+            M = n
+            r = n
+            while r % p != 0:
+                r += 1
+            if r - r.valuation(p) < n:
+                M = r + 1
+        else:
+            M = n
+            while M - RR(log(M) / log(p)).floor() < n:
+                M += 1
+        return M
+
+    @staticmethod
+    def _Dpol(pol, E):
+        r"""
+        Return the image of the polynomial ``pol`` in `x` (or in `x, y`) under
+        the invariant derivation dual to `dx/(2y + a_1 x + a_3)` on ``E``, and
+        ``pol`` itself as a polynomial in `x, y`.
+        """
+        R = PolynomialRing(pol.base_ring(), names=('x', 'y'))
+        x, y = R.gens()
+        pol = R(pol)
+        f = x**3 + E.a2() * x**2 + E.a4() * x + E.a6()
+        return (pol.derivative(x) * (2 * y + E.a1() * x + E.a3())
+                + pol.derivative(y) * (f.derivative(x) - E.a1() * y), pol)
+
+    def _phi1_Qp(self, Q):
+        r"""
+        Return `\phi_1(Q)` for a point ``Q`` of `X(\QQ_p)`.
+        """
+        if Q[2] == 0:
+            return self.E1Qp(0)
+        x, y = Q[0] / Q[2], Q[1] / Q[2]**3
+        return self.E1Qp(self.a6 * x**2, self.a6 * y)
+
+    def _phi2_Qp(self, Q):
+        r"""
+        Return `\phi_2(Q)` for a point ``Q`` of `X(\QQ_p)`.
+        """
+        if Q[2] == 0:
+            return self.E2Qp(0, self.a0 * Q[1] / Q[0]**3)
+        x, y = Q[0] / Q[2], Q[1] / Q[2]**3
+        if x == 0:
+            return self.E2Qp(0)
+        return self.E2Qp(self.a0 / x**2, self.a0 * y / x**3)
+
+    def _param_f1(self, x, y):
+        return self.a6 * x**2, self.a6 * y
+
+    def _param_f2(self, x, y):
+        return self.a0 * x**(-2), self.a0 * y * x**(-3)
+
+    def _lift_to_Qp(self, P):
+        r"""
+        Return a point of `X(\QQ_p)` that reduces to the affine point ``P`` of
+        `X(\GF{p})`: with `x \in \{0, \dots, p-1\}` if `y(P) \neq 0`, and with
+        `y = 0` otherwise.
+        """
+        p = self.p
+        xP, yP = ZZ(P[0]), ZZ(P[1])
+        if yP == 0:
+            for r, _ in self.f.change_ring(self.Qp).roots():
+                if r.valuation() >= 0 and (ZZ(r) - xP) % p == 0:
+                    return self.HQp(r, 0)
+        else:
+            for Q in self.HQp.lift_x(self.Qp(xP), all=True):
+                if (ZZ(Q[1]) - yP) % p == 0:
+                    return Q
+        raise RuntimeError("could not lift %s to a p-adic point" % (P,))
+
+    def _local_coordinates_at_infinity(self, name='t'):
+        r"""
+        Return local coordinates `(x(t), y(t))` at a point at infinity of
+        `X(\QQ_p)`, with `x(t) = 1/t`.
+        """
+        pol = self.HQp.hyperelliptic_polynomials()[0]
+        K = LaurentSeriesRing(self.Qp, name, self.prec + 2)
+        t = K.gen()
+        x = t**(-1)
+        y = (pol(x))**(QQ(1) / 2)
+        return x + O(t**(self.prec + 2)), y + O(t**(self.prec + 2))
+
+    # ------------------------------------------------------------------
+    # The integral of x dx/2y on an elliptic curve
+    # ------------------------------------------------------------------
+
+    def _int_w1_b(self, E, P, m, fm=None, Dfm=None):
+        r"""
+        Return the integral of `x\, dx/(2y + a_1 x + a_3)` from a tangential base
+        point at infinity to the point ``P`` of `E(\QQ_p)`, of infinite order,
+        where `mP` reduces to infinity.
+
+        This uses only the group law and the formal group, not Coleman
+        integration.
+        """
+        p, prec = self.p, self.prec
+        if fm is None:
+            if m % 2 == 1:
+                fm = E.division_polynomial(m)
+            else:
+                fm = E.division_polynomial(m, two_torsion_multiplicity=1)
+        else:
+            fm = PolynomialRing(fm.base_ring(), names=('x', 'y'))(fm)
+        if Dfm is None:
+            Dfm, fm = self._Dpol(fm, E)
+        else:
+            Dfm = PolynomialRing(fm.base_ring(), names=('x', 'y'))(Dfm)
+        fmP = fm(P[0], P[1])
+        DfmP = Dfm(P[0], P[1])
+        mP = m * P
+        tmP = -mP[0] / mP[1]
+        if tmP.valuation() < 1:
+            raise RuntimeError("mP does not reduce to infinity")
+        Ef = E.formal_group()
+        adj_prec = self._adjusted_prec_log(prec + m.valuation(p))
+        xinf = Ef.x(prec=adj_prec)
+        omegainf = Ef.differential(prec=adj_prec + 2)
+        omega1 = xinf * omegainf
+        t = omega1.parent().gens()[0]
+        # E.a1()/2 is the constant of integration that makes the integral odd
+        intmP = ((omega1.integral() + t**(-1)).power_series().truncate()(tmP)
+                 - tmP**(-1) + E.a1() / 2)
+        out = 1 / m * (intmP + 1 / m * DfmP / fmP) + O(p**prec)
+        return Qp(p, out.precision_relative())(out)
+
+    # ------------------------------------------------------------------
+    # Local heights away from p
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def has_potential_good_reduction(H, q):
+        r"""
+        Return ``True`` if the genus 2 curve ``H`` has potential good reduction
+        at the prime ``q``.
+
+        This uses the type of the stable reduction given by
+        :func:`genus2reduction`: type (I) means potential good reduction.
+
+        EXAMPLES:
+
+        The curve `y^2 = x^6 + 5` has bad reduction at `2, 3` and `5`. Over
+        `\QQ_5(5^{1/6})` the change of variables `x = 5^{1/6} x'`,
+        `y = 5^{1/2} y'` gives `y'^2 = x'^6 + 1`, which has good reduction at
+        `5`. At a prime of good reduction, such as `7`, the answer is
+        ``True``::
+
+            sage: R.<x> = QQ[]
+            sage: H = HyperellipticCurve(x^6 + 5)
+            sage: [QuadraticChabautyBielliptic.has_potential_good_reduction(H, q) for q in [2, 3, 5, 7]]
+            [False, False, True, True]
+        """
+        f, h = H.hyperelliptic_polynomials()
+        R = genus2reduction(h, f)
+        try:
+            return '(I)' in R.local_data[q]
+        except KeyError:
+            return True
+
+    def _non_archimedean_local_height(self, P, v, weighted=False, is_minimal=None):
+        r"""
+        Return the local height of ``P`` at the place ``v``, with the `p`-adic
+        logarithm instead of the real one; if ``v`` is ``None``, return the sum
+        of the local heights at all places away from `p`.
+
+        This is Sage's ``non_archimedean_local_height`` with the `p`-adic
+        logarithm, as in [Bia2020]_. ``P`` is a point on an integral model of an
+        elliptic curve over a number field.
+        """
+        if P.curve().integral_model() != P.curve():
+            raise ValueError("P must be a point on an integral model")
+        Kp = self.Qp
+        if v is None:
+            D = P.curve().discriminant()
+            K = P.curve().base_ring()
+            if K is QQ:
+                factorD = D.factor()
+                c = 1 if P[0] == 0 else P[0].denominator()
+                # the last sum is for the bad primes dividing c where the
+                # model is not minimal
+                h = (Kp(c).log()
+                     + sum(self._non_archimedean_local_height(P, q, weighted=True,
+                                                              is_minimal=(e < 12))
+                           for q, e in factorD if not q.divides(c))
+                     + sum(self._non_archimedean_local_height(P, q, weighted=True)
+                           - c.valuation(q) * Kp(q).log()
+                           for q, e in factorD if e >= 12 and q.divides(c)))
+            else:
+                factorD = K.factor(D)
+                c = K.ideal(1) if P[0] == 0 else K.ideal(P[0]).denominator()
+                h = (Kp(c.norm()).log()
+                     + sum(self._non_archimedean_local_height(P, w, weighted=True,
+                                                              is_minimal=(e < 12))
+                           for w, e in factorD if not w.divides(c))
+                     + sum(self._non_archimedean_local_height(P, w, weighted=True)
+                           - c.valuation(w) * Kp(w.norm()).log()
+                           for w, e in factorD if e >= 12 and w.divides(c)))
+                if not weighted:
+                    h /= K.degree()
+            return h
+
+        if is_minimal:
+            E = P.curve()
+            offset = ZZ.zero()
+            Pmin = P
+        else:
+            E = P.curve().local_minimal_model(v)
+            Pmin = P.curve().isomorphism_to(E)(P)
+            offset = (P.curve().discriminant() / E.discriminant()).valuation(v)
+        a1, a2, a3, a4, a6 = E.a_invariants()
+        b2, b4, b6, b8 = E.b_invariants()
+        c4 = E.c4()
+        x, y = Pmin.xy()
+        D = E.discriminant()
+        N = D.valuation(v)
+        A = (3 * x**2 + 2 * a2 * x + a4 - a1 * y).valuation(v)
+        B = (2 * y + a1 * x + a3).valuation(v)
+        C = (3 * x**4 + b2 * x**3 + 3 * b4 * x**2 + 3 * b6 * x + b8).valuation(v)
+        if A <= 0 or B <= 0:  # good reduction
+            r = max(0, -x.valuation(v))
+        elif c4.valuation(v) == 0:  # multiplicative reduction
+            n = min(B, N / 2)
+            r = -n * (N - n) / N
+        elif C >= 3 * B:  # additive reduction of type IV or IV*
+            r = -2 * B / 3
+        else:  # additive reduction of type III, III* or I*_m
+            r = -C / 4
+        r -= offset / 6
+        if not r:
+            return Kp(0)
+        if E.base_ring() is QQ:
+            Nv = Integer(v)
+        else:
+            Nv = v.norm()
+            if not weighted:
+                r = r / (v.ramification_index() * v.residue_class_degree())
+        return r * Kp(Nv).log()
+
+    def _local_height_minimal(self, i, pt, q):
+        r"""
+        Return the local height at `q` of the point ``pt`` `= (X, Y)` of `E_i`,
+        computed on the minimal model of `E_i`. The coordinates are rational
+        numbers or elements of `\QQ_q`.
+        """
+        Em = self.E1m if i == 1 else self.E2m
+        u, r, s, t = (self._iso1 if i == 1 else self._iso2).tuple()
+        X, Y = pt
+        x = (X - r) / u**2
+        y = (Y - s * (X - r) - t) / u**3
+        a1, a2, a3, a4, a6 = Em.a_invariants()
+        b2, b4, b6, b8 = Em.b_invariants()
+        N = Em.discriminant().valuation(q)
+        A = _valuation(3 * x**2 + 2 * a2 * x + a4 - a1 * y, q)
+        B = _valuation(2 * y + a1 * x + a3, q)
+        C = _valuation(3 * x**4 + b2 * x**3 + 3 * b4 * x**2 + 3 * b6 * x + b8, q)
+        if A <= 0 or B <= 0:
+            rr = max(0, -_valuation(x, q))
+        elif Em.c4().valuation(q) == 0:
+            n = min(B, QQ(N) / 2)
+            rr = -n * (N - n) / N
+        elif C >= 3 * B:
+            rr = -2 * QQ(B) / 3
+        else:
+            rr = -QQ(C) / 4
+        return QQ(rr) * self.Qp(q).log()
+
+    @staticmethod
+    def _local_heights_at_bad_primes(E, Enonmin, K):
+        r"""
+        Return the primes `q` at which the local heights on `q`-integral points
+        of ``Enonmin`` can be nonzero, and the sets `W_q` of their values
+        ([Bia2020]_, Lemma 6.4), computed on the minimal model ``E``.
+
+        OUTPUT: a pair ``(L, W)``; ``W[i]`` is the set of values of the local
+        height at ``L[i]``, on the minimal model, of the points of ``Enonmin``
+        with `q`-integral coordinates.
+        """
+        bad_primes = E.base_ring()(E.discriminant()).support()
+        delta = Enonmin.discriminant() / E.discriminant()
+        W = []
+        bad_primes_new = []
+        for q in bad_primes:
+            if E.tamagawa_number(q) == 1:
+                continue
+            bad_primes_new.append(q)
+            logq = K(q).log()
+            ks = E.kodaira_symbol(q)
+            if E.has_additive_reduction(q):
+                if ks == KodairaSymbol(3):  # III
+                    W.append([-QQ(1) / 2 * logq])
+                elif ks == KodairaSymbol(4):  # IV
+                    W.append([-QQ(2) / 3 * logq])
+                elif ks == KodairaSymbol(-1):  # I0*
+                    W.append([-logq])
+                elif ks == KodairaSymbol(-4):  # IV*
+                    W.append([-QQ(4) / 3 * logq])
+                elif ks == KodairaSymbol(-3):  # III*
+                    W.append([-QQ(3) / 2 * logq])
+                else:  # Im*
+                    if E.tamagawa_number(q) == 2:
+                        W.append([-logq])
+                    else:
+                        n = Integer(-5)
+                        while ks != KodairaSymbol(n):
+                            n = n - 1
+                        m = -n - 4
+                        W.append([-logq, -QQ(m + 4) / 4 * logq])
+            else:  # multiplicative
+                n = Integer(5)
+                while ks != KodairaSymbol(n):
+                    n = n + 1
+                m = n - 4
+                if E.tamagawa_number(q) == 2:
+                    W.append([-QQ(m) / 4 * logq])
+                else:
+                    W.append([-QQ(j * (m - j)) / m * logq for j in range(1, m // 2 + 1)])
+
+        for j in range(len(W)):
+            q = bad_primes_new[j]
+            if q == 2 and E.has_split_multiplicative_reduction(q):
+                continue
+            W[j] = [0] + W[j]
+            if delta.valuation(q) > 0:
+                W[j] = _unique(W[j] + [2 * k * K(q).log()
+                                       for k in range(1, ZZ(delta.valuation(q) / 12) + 1)])
+
+        for q in [fq for fq, _ in delta.factor()]:
+            if q not in bad_primes_new:
+                if (q == 2 and E.Np(2) == 1) or (q == 3 and E.Np(3) == 1):
+                    W.append([2 * k * K(q).log() for k in range(1, ZZ(delta.valuation(q) / 12) + 1)])
+                else:
+                    W.append([2 * k * K(q).log() for k in range(0, ZZ(delta.valuation(q) / 12) + 1)])
+                bad_primes_new.append(q)
+        return bad_primes_new, W
+
+    # ------------------------------------------------------------------
+    # The set Omega
+    # ------------------------------------------------------------------
+
+    def _local_point(self, q, search_limit=None):
+        r"""
+        Return a point of `X(\QQ_q)`: a pair ``(x, y)`` with `x \in \QQ`, or
+        ``("infinity", Y)`` for the point `(1 : Y : 0)`. Return ``None`` if the
+        search finds no point.
+
+        A rational point of `X` is used first, since it lies in `X(\QQ_q)`
+        for every `q`.
+        """
+        for P in self.search_points():
+            if P[2] == 0:
+                return ("infinity", P[1] / P[0]**3)
+            if P[1] != 0:
+                return (P[0], P[1])
+        Kq = Qp(q, 40)
+        if Kq(self.a6).is_square():
+            return ("infinity", Kq(self.a6).sqrt())
+        if search_limit is None:
+            search_limit = max(q**2, 50)
+        xs = []
+        for a in range(search_limit + 1):
+            xs += [QQ(a), QQ(-a)]
+        for k in range(1, 5):
+            for a in range(1, q):
+                xs += [QQ(a) / q**k, QQ(-a) / q**k]
+        for x in xs:
+            fx = self.f(x)
+            if fx != 0 and Kq(fx).is_square():
+                return (x, Kq(fx).sqrt())
+        return None
+
+    def _w_q(self, zq, q):
+        r"""
+        Return `w_q(z_q)` of [BP2024]_, Proposition 2.6, for the point ``zq`` of
+        `X(\QQ_q)`, shifted to the minimal models.
+        """
+        logq = self.Qp(q).log()
+        d1 = QQ(self.delta1.valuation(q)) / 6
+        d2 = QQ(self.delta2.valuation(q)) / 6
+        v0, v6 = self.a0.valuation(q), self.a6.valuation(q)
+        if zq[0] == "infinity":
+            l2 = self._local_height_minimal(2, (0, self.a0 * zq[1]), q)
+            return l2 + (v6 - d1) * logq
+        x, y = zq
+        if x == 0:
+            l1 = self._local_height_minimal(1, (0, self.a6 * y), q)
+            return -l1 + (d2 - v0) * logq
+        l1 = self._local_height_minimal(1, (self.a6 * x**2, self.a6 * y), q)
+        l2 = self._local_height_minimal(2, (self.a0 / x**2, self.a0 * y / x**3), q)
+        return -l1 + l2 - 2 * QQ(x).valuation(q) * logq
+
+    def _compute_omega(self):
+        r"""
+        Compute a finite set containing `\Omega` ([BP2024]_, Theorem 2.4 (c) and
+        Proposition 2.6), for the minimal models of `E_1` and `E_2`.
+
+        For each prime `q \ne p` that matters, the set `\Omega_q` is the union of
+
+        - `-W_q^{E_1} + W_q^{E_2} - \{n \log q\}`, `n` even, `-v_q(a_6) \le n \le
+          v_q(a_0)`,
+        - `-W_q^{E_1} + (v_q(\delta_2)/6 - v_q(a_0)) \log q`,
+        - `W_q^{E_2} + (v_q(a_6) - v_q(\delta_1)/6) \log q`,
+
+        where `W_q^{E_i}` are the local heights on the minimal model of the points
+        with `q`-integral coordinates on `E_i`. The terms with `\delta_i` come
+        from the change to minimal models.
+        """
+        Kp = self.Qp
+        p, prec = self.p, self.prec
+        bad1, W1 = self._local_heights_at_bad_primes(self.E1m, self.E1, Kp)
+        bad2, W2 = self._local_heights_at_bad_primes(self.E2m, self.E2, Kp)
+        bad3 = _unique(self.a0.prime_factors() + self.a6.prime_factors())
+        Wq_list = []
+        self.Omega_q = {}
+        for q in _unique(bad1 + bad2 + bad3):
+            values = None
+            if self.potential_good_primes and self.has_potential_good_reduction(self.H, q):
+                zq = self._local_point(q)
+                if zq is not None:
+                    values = [self._w_q(zq, q)]
+                    self._print("q = %s: potential good reduction, one value" % q)
+            if values is None:
+                WE1q = self._W_set(1, q, bad1, W1)
+                WE2q = self._W_set(2, q, bad2, W2)
+                logq = Kp(q).log()
+                d1 = QQ(self.delta1.valuation(q)) / 6
+                d2 = QQ(self.delta2.valuation(q)) / 6
+                v0, v6 = self.a0.valuation(q), self.a6.valuation(q)
+                evens = [2 * j for j in range(ceil(QQ(-v6) / 2), floor(QQ(v0) / 2) + 1)]
+                values = ([-w1 + (d2 - v0) * logq for w1 in WE1q]
+                          + [-w1 + w2 - n * logq
+                             for w1, w2, n in itertools.product(WE1q, WE2q, evens)]
+                          + [w2 + (v6 - d1) * logq for w2 in WE2q])
+                self._print("q = %s: %s values" % (q, len(_unique(values))))
+            self.Omega_q[q] = _unique([Kp(w) + O(p**prec) for w in values])
+            Wq_list.append(self.Omega_q[q])
+        self.Omega = _unique([Kp(sum(c)) + O(p**prec) for c in itertools.product(*Wq_list)])
+        self._print("number of elements in Omega:", len(self.Omega))
+
+    def _W_set(self, i, q, bad, W):
+        r"""
+        Return the set `W_q^{E_i}` of local heights (on the minimal model) of the
+        points of `E_i` with `q`-integral coordinates.
+        """
+        if q in bad:
+            return W[bad.index(q)]
+        E = self.E1 if i == 1 else self.E2
+        if (q == 2 and E.Np(2) == 1) or (q == 3 and E.Np(3) == 1):
+            return []
+        if (q == 2 and E.has_split_multiplicative_reduction(2)
+                and E.kodaira_symbol(2) == KodairaSymbol(5)):
+            return []
+        return [0]
+
+    # ------------------------------------------------------------------
+    # Heights and the constants alpha_1, alpha_2
+    # ------------------------------------------------------------------
+
+    def _setup_models_and_heights(self):
+        r"""
+        Compute the minimal models of `E_1`, `E_2`, the isomorphisms to them,
+        points of infinite order and their `p`-adic heights.
+        """
+        p, prec = self.p, self.prec
+        self.E1m = self.E1.minimal_model()
+        self.E2m = self.E2.minimal_model()
+        self._iso1 = self.E1.isomorphism_to(self.E1m)
+        self._iso2 = self.E2.isomorphism_to(self.E2m)
+        self.delta1 = self.E1.discriminant() / self.E1m.discriminant()
+        self.delta2 = self.E2.discriminant() / self.E2m.discriminant()
+        self.P1 = self._mordell_weil_over_Q(1)["gens"][0]
+        self.P2 = self._mordell_weil_over_Q(2)["gens"][0]
+        # heights on the minimal models (Sage's heights on non-minimal models
+        # are not reliable)
+        self.hP1 = self.E1m.padic_height(p, prec)(self._iso1(self.P1))
+        self.hP2 = self.E2m.padic_height(p, prec)(self._iso2(self.P2))
+        self.E1Fp = self.E1.change_ring(self.Fp)
+        self.E2Fp = self.E2.change_ring(self.Fp)
+        self.m1 = self.E1Fp.abelian_group().exponent()
+        self.m2 = self.E2Fp.abelian_group().exponent()
+        self.E1Qp = self.E1.change_ring(self.Qp)
+        self.E2Qp = self.E2.change_ring(self.Qp)
+
+    def _setup_alphas(self):
+        r"""
+        Compute the `p`-adic sigma functions, the constants `c_1`, `c_2`, the
+        formal logarithms and `\alpha_i = h_p(P_i)/\mathrm{Log}^2(P_i)`.
+        """
+        p, prec = self.p, self.prec
+        sigmas, cs = [], []
+        for E in (self.E1, self.E2):
+            e2 = E.padic_E2(p, prec, check_hypotheses=False)
+            try:
+                sigma = E.padic_sigma(p, prec, E2=e2).truncate()
+            except ValueError:
+                e2 = E.padic_E2(p, prec + 5, check_hypotheses=False)
+                sigma = E.padic_sigma(p, prec, E2=e2).truncate()
+            sigmas.append(sigma)
+            cs.append((E.a1()**2 + 4 * E.a2() - e2) / 12)
+        self.sigma1, self.sigma2 = sigmas
+        self.c1, self.c2 = cs
+        log_prec = self._adjusted_prec_log(prec + max(self.m1.valuation(p), self.m2.valuation(p)))
+        self.Log1 = self.E1.formal_group().log(prec=log_prec).truncate()
+        self.Log2 = self.E2.formal_group().log(prec=log_prec).truncate()
+        logs = []
+        for E, Efp, Log, P in ((self.E1, self.E1Fp, self.Log1, self.P1),
+                               (self.E2, self.E2Fp, self.Log2, self.P2)):
+            ordP = Efp(P).order()
+            mP = ordP * P
+            z = self.Qp(-(mP[0] / mP[1]))
+            LogP = 1 / ordP * Log(z) + O(p**prec)
+            logs.append(Qp(p, prec - LogP.valuation())(LogP))
+        self.alpha1 = self.hP1 / logs[0]**2
+        self.alpha2 = self.hP2 / logs[1]**2
+
+    # ------------------------------------------------------------------
+    # Residue discs and the function rho
+    # ------------------------------------------------------------------
+
+    def _residue_discs(self):
+        r"""
+        Compute the residue discs of `X(\QQ_p)` up to the automorphisms
+        `(x, y) \mapsto (\pm x, \pm y)`, and the division polynomials used for
+        the heights.
+
+        EXAMPLES:
+
+        For `y^2 = x^6 - 2x^4 - 2x^2 + 1` and `p = 7` there are four discs up
+        to the automorphisms. The points `(2, 2)` and `(3, 2)` modulo `7` are
+        in different discs, although Sage 10.10 says that the point `(2, 2)`
+        is equal to `(4, 2) = (-3, 2)`, because `2^3 = 1` in `\GF{7}`::
+
+            sage: R.<x> = QQ[]
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 - 2*x^4 - 2*x^2 + 1), p=7)
+            sage: C._setup_models_and_heights()
+            sage: C._residue_discs()
+            sage: C.discs
+            [(1 : 1 : 0), (0 : 1 : 1), (2 : 2 : 1), (3 : 2 : 1)]
+        """
+        # The points are compared with _PointSet, not with ==: in Sage 10.10,
+        # == of points of a hyperelliptic curve over F_p says that (x : y : 1)
+        # and (zeta*x : y : 1) are equal when zeta^3 = 1, so for p = 1 mod 3 it
+        # would drop residue discs.
+        discs = []
+        seen = _PointSet()
+        for P in self.Hp.points():
+            if P in seen:
+                continue
+            discs.append(P)
+            for Q in self._orbit(P):
+                seen.add(Q)
+        self.discs = discs
+        for i, E, m in ((1, self.E1, self.m1), (2, self.E2, self.m2)):
+            if m % 2 != 0:
+                fm = E.division_polynomial(m)
+            else:
+                fm = E.division_polynomial(m, two_torsion_multiplicity=1)
+            Dfm, fm = self._Dpol(fm, E)
+            setattr(self, "fm%s" % i, fm)
+            setattr(self, "Dfm%s" % i, Dfm)
+
+    def _constants_at(self, i, fi):
+        r"""
+        Return `\mathrm{Log}(f_i)`, the integral of `x\,dx/2y` to `f_i`, and
+        `\lambda_p(f_i)` for the point ``fi`` `= \phi_i(Q)` of `E_i(\QQ_p)`.
+        """
+        p = self.p
+        E = self.E1 if i == 1 else self.E2
+        EQp = self.E1Qp if i == 1 else self.E2Qp
+        m = self.m1 if i == 1 else self.m2
+        fm, Dfm = (self.fm1, self.Dfm1) if i == 1 else (self.fm2, self.Dfm2)
+        Log = self.Log1 if i == 1 else self.Log2
+        sigma = self.sigma1 if i == 1 else self.sigma2
+        if fi[2] == 0:
+            return 0, 0, 0
+        if (m * fi).is_zero():
+            # fi is a torsion point
+            Hname = "_H%sQp" % i
+            if not hasattr(self, Hname):
+                setattr(self, Hname, HyperellipticCurve(EQp.hyperelliptic_polynomials()[0]))
+            HE = getattr(self, Hname)
+            int_w1 = (HE.coleman_integrals_on_basis(HE(fi[0], -fi[1]), HE(fi[0], fi[1]))[1]
+                      * (QQ(1) / 2))
+            if fi[1] != 0:
+                falg_x = QQ(fi[0])
+                try:
+                    falg = E.lift_x(falg_x)
+                except ValueError:
+                    polE = E.defining_polynomial()
+                    x1, y1, z1 = polE.parent().gens()
+                    polval = polE(falg_x, y1, 1)
+                    xv = PolynomialRing(QQ, "x").gen()
+                    Lf = NumberField(polval[0, 0, 0] + xv**2 * polval[0, 2, 0],
+                                     names=('falg_y',))
+                    falg = E.change_ring(Lf).lift_x(falg_x)
+                h = -self._non_archimedean_local_height(falg, None)
+            else:
+                # [BBM16, Lemma 4.1]
+                h = QQ(1) / 2 * log(self.Qp(3 * fi[0]**2 + 2 * E.a2() * fi[0] + E.a4()))
+            return 0, int_w1, h
+        mf = m * fi
+        Logf = 1 / m * Log(-self.Qp(mf[0] / mf[1]))
+        int_w1 = self._int_w1_b(E, fi, m, fm=fm, Dfm=Dfm)
+        h = -2 / m**2 * log(sigma(-mf[0] / mf[1]) / fm(fi[0], fi[1]))
+        return Logf, int_w1, h
+
+    def _rho_for_disc(self, P):
+        r"""
+        Return the quadratic Chabauty function `\rho` on the residue disc of the
+        point ``P`` of `X(\GF{p})`, as a power series in `t`, where `p t` is a
+        local coordinate.
+
+        OUTPUT: a tuple ``(rho, Q, xx, yy, t)``, where ``Q`` is a point of
+        `X(\QQ_p)` in the disc, ``(xx, yy)`` are local coordinates at ``Q``
+        and ``t`` is the variable of ``rho``.
+        """
+        p = self.p
+        if P[2] != 0:
+            Q = self._lift_to_Qp(P)
+            xx, yy = self.HQp.local_coord(Q, prec=self.prec)
+        else:
+            Q = self.HQp.points_at_infinity()[0]
+            xx, yy = self._local_coordinates_at_infinity()
+        f1 = self._phi1_Qp(Q)
+        f2 = self._phi2_Qp(Q)
+        Logf1, int_w1_b_f1, hf1 = self._constants_at(1, f1)
+        Logf2, int_w1_b_f2, hf2 = self._constants_at(2, f2)
+        int_w1bar_b_f1 = int_w1_b_f1 + self.c1 * Logf1
+        int_w1bar_b_f2 = int_w1_b_f2 + self.c2 * Logf2
+
+        # expansions on E1
+        x_in_disk_of_f1, y_in_disk_of_f1 = self._param_f1(xx, yy)
+        t = x_in_disk_of_f1.parent().gens()[0]
+        x_f1_new = x_in_disk_of_f1(p * t)
+        y_f1_new = y_in_disk_of_f1(p * t)
+        w0_1 = x_f1_new.derivative() / (2 * y_f1_new)
+        w1_1 = x_f1_new * w0_1
+        w0_1_int = w0_1.integral()
+        log_near_f1 = Logf1 + w0_1_int
+        w1_1_int = w1_1.integral()
+        if f1[2] == 0:
+            # the last term accounts for the non-normalised parameter; adding
+            # t^(-1) before integrating removes the term -2*log(t) of h_nearf1
+            double1 = (w0_1 * w1_1_int + t**(-1)).integral() + log(self.Qp(self.a6)) / 2
+        else:
+            double1 = (w0_1 * w1_1_int).integral()
+        twice_double_int_near_f1 = self.c1 * w0_1_int**2 + 2 * double1
+        h_nearf1 = hf1 + twice_double_int_near_f1 + 2 * int_w1bar_b_f1 * w0_1_int
+
+        # expansions on E2
+        x_in_disk_of_f2, y_in_disk_of_f2 = self._param_f2(xx, yy)
+        if P[2] == 0 and f2[1] != y_in_disk_of_f2(Integer(0)):
+            y_in_disk_of_f2 = -y_in_disk_of_f2
+            if y_in_disk_of_f2(Integer(0)) - f2[1] != 0:
+                raise RuntimeError("the disc at infinity does not map to f2")
+        x_f2_new = x_in_disk_of_f2(p * t)
+        y_f2_new = y_in_disk_of_f2(p * t)
+        w0_2 = x_f2_new.derivative() / (2 * y_f2_new)
+        w1_2 = x_f2_new * w0_2
+        w0_2_int = w0_2.integral()
+        log_near_f2 = Logf2 + w0_2_int
+        w1_2_int = w1_2.integral()
+        if f2[2] == 0:
+            double2 = (w0_2 * w1_2_int + t**(-1)).integral() + log(self.Qp(self.a0)) / 2
+        else:
+            double2 = (w0_2 * w1_2_int).integral()
+        twice_double_int_near_f2 = self.c2 * w0_2_int**2 + 2 * double2
+        h_nearf2 = hf2 + twice_double_int_near_f2 + 2 * int_w1bar_b_f2 * w0_2_int
+
+        # change to the minimal models
+        h_nearf1 = h_nearf1 - log(self.Qp(self.delta1)) / 6
+        h_nearf2 = h_nearf2 - log(self.Qp(self.delta2)) / 6
+
+        if f1[2] != 0 and f2[2] != 0:
+            rho = (h_nearf1 - h_nearf2 - 2 * log(xx(p * t) / xx[0]) - 2 * log(xx[0])
+                   - self.alpha1 * log_near_f1**2 + self.alpha2 * log_near_f2**2)
+        else:
+            rho = (h_nearf1 - h_nearf2
+                   - self.alpha1 * log_near_f1**2 + self.alpha2 * log_near_f2**2)
+        try:
+            rho = rho.power_series()
+        except AttributeError:
+            pass
+        return rho, Q, xx, yy, t
+
+    # ------------------------------------------------------------------
+    # Zeros of rho - omega
+    # ------------------------------------------------------------------
+
+    def _find_points(self):
+        r"""
+        Find, on every residue disc and for every `\omega \in \Omega`, the zeros
+        of `\rho - \omega` ([BP2024]_, Proposition 3.12 and Lemma 3.13).
+
+        Sets ``self.points``: for each `\omega`, a list of points of `X(\QQ_p)`.
+        """
+        p = self.p
+        points = [[] for _ in self.Omega]
+        self.rho_list = []
+        Rt = PolynomialRing(self.Qp, 't')
+        tt = Rt.gen()
+        epsilon = min([self.alpha1.valuation(), -2 * self.m1.valuation(p),
+                       self.alpha2.valuation(), -2 * self.m2.valuation(p)])
+
+        def bound_N(M):
+            return (M - RR(log(M) / log(p)).floor() - RR(log(M - 1) / log(p)).floor()
+                    + epsilon)
+
+        for P in self.discs:
+            rho, Q, xx, yy, t = self._rho_for_disc(P)
+            self.rho_list.append(rho)
+            M = rho.prec()
+            N = bound_N(M)
+            for l, omega in enumerate(self.Omega):
+                rhoomega = rho - omega
+                k = min(rhoomega[j].valuation(p) for j in range(M))
+                rhoomega = (p**(-k) * rhoomega).truncate()
+                if rhoomega.degree() < M - 1:
+                    M = rhoomega.degree() + 1
+                    N = bound_N(M)
+                poly = Rt(0)
+                for j in range(M):
+                    if rhoomega[j].valuation() >= N - k:
+                        continue
+                    poly += (rhoomega[j] + O(p**(N - k))) * tt**j
+                if poly.degree() > 0:
+                    NNk = min(poly[j].precision_absolute() for j in range(poly.degree()))
+                    if NNk < N - k:
+                        N = NNk + k
+                val = poly.valuation()
+                if val > 0:
+                    if val > 1:
+                        if val != 2:
+                            raise RuntimeError("a root of multiplicity > 2")
+                        if not (Q[0] == 0 or Q[1] == 0 or Q[2] == 0):
+                            raise RuntimeError("a double root at a point that is not "
+                                               "fixed by an automorphism")
+                        points[l].append(Q)
+                    else:
+                        val_rho = N - k
+                        val_der = poly.derivative()(O(p**(N - k))).valuation()
+                        if not val_der < ceil(QQ(val_rho) / 2):
+                            raise RuntimeError("Hensel's lemma does not apply; "
+                                               "increase the precision")
+                        t0 = O(p**(val_rho - val_der + 1))
+                        points[l].append(self.HQp(xx(t0), yy(t0)))
+                g = poly.shift(-val)
+                if g.degree() <= 0 or N - k <= 0:
+                    continue
+                for r in pari(g).polrootspadic(p, N - k):
+                    r = self.Qp(r.sage())
+                    if r.valuation() < 0:
+                        continue
+                    val_rho = min(poly(r).valuation(), N - k)
+                    val_der = poly.derivative()(r).valuation()
+                    if not val_der < ceil(QQ(val_rho) / 2):
+                        raise RuntimeError("Hensel's lemma does not apply; "
+                                           "increase the precision")
+                    t0 = p * r + O(p**(val_rho - val_der + 1))
+                    points[l].append(self.HQp(xx(t0), yy(t0)))
+        self.points = points
+
+    # ------------------------------------------------------------------
+    # Recognising rational points
+    # ------------------------------------------------------------------
+
+    def _recognise(self, P):
+        r"""
+        Return the rational point of `X` equal to the point ``P`` of `X(\QQ_p)`
+        (up to the precision of ``P``), or ``None``.
+        """
+        if P[2] == 0:
+            if not self.a6.is_square():
+                return None
+            Y = P[1] / P[0]**3
+            for s in (self.a6.sqrt(), -self.a6.sqrt()):
+                if Y == s:
+                    return self.H(1, s, 0)
+            return None
+        x, y = P[0] / P[2], P[1] / P[2]**3
+        candidates = []
+        try:
+            candidates.append(QQ(x))
+        except (ArithmeticError, TypeError, ValueError):
+            pass
+        try:
+            pol = PolynomialRing(QQ, 'x')(algdep(x, 1))
+            candidates += [r for r, _ in pol.roots()]
+        except (ArithmeticError, TypeError, ValueError):
+            pass
+        for xr in _unique(candidates):
+            if x != xr:
+                continue
+            for R in self.H.lift_x(xr, all=True):
+                if R[1] == y:
+                    return R
+        return None
+
+    # ------------------------------------------------------------------
+    # Putting it together
+    # ------------------------------------------------------------------
+
+    def _solve(self):
+        r1, r2 = self.ranks()
+        if (r1, r2) != (1, 1):
+            raise ValueError("quadratic Chabauty needs rank E1(QQ) = rank E2(QQ) = 1, "
+                             "but the ranks are %s and %s" % (r1, r2))
+        self._setup_models_and_heights()
+        self._setup_alphas()
+        self._residue_discs()
+        if self._Omega_input is None:
+            self._compute_omega()
+        else:
+            self.Omega = [self.Qp(w) for w in self._Omega_input]
+        self._find_points()
+
+        rational, other = [], []
+        for pts in self.points:
+            rat_l, oth_l = [], []
+            for P in pts:
+                R = self._recognise(P)
+                if R is None:
+                    oth_l.append(P)
+                else:
+                    rat_l.append(R)
+            rational.append(rat_l)
+            other.append(oth_l)
+
+        all_rational = [R for lst in rational for R in lst]
+        if len(_unique_points(all_rational)) < len(all_rational):
+            warnings.warn("two elements of Omega gave the same rational point; "
+                          "the precision is probably too low")
+        found = self._finalize(all_rational)
+        for P in self.search_points():
+            if not any(_same_point(Q, R) for Q in self._orbit(P) for R in found):
+                raise RuntimeError("the rational point %s was not found; the precision "
+                                   "is probably too low" % (P,))
+        if self.omega_info:
+            return ([self._finalize(lst) for lst in rational],
+                    [self._finalize(lst) for lst in other])
+        return found, self._finalize([P for lst in other for P in lst])
+
+    def solve(self):
+        r"""
+        Compute the rational points of `X` with quadratic Chabauty.
+
+        OUTPUT: a pair ``(rational_points, other_points)``. ``rational_points``
+        is a list of rational points of `X`. ``other_points`` is a list of
+        points of `X(\QQ_p)` that are zeros of some `\rho - \omega` but were
+        not recognised as rational points; their precision is in general
+        smaller than ``prec``. If ``other_points`` is empty,
+        ``rational_points`` is the whole set `X(\QQ)`. Otherwise another
+        argument, such as the Mordell--Weil sieve, is needed for these points.
+
+        With ``omega_info=True``, both lists are split into one list for each
+        element of `\Omega`.
+
+        If `E_1(\QQ)` or `E_2(\QQ)` has rank `0`, the output is computed from the
+        torsion points, as in :meth:`ChabautyBielliptic.solve`, and
+        ``omega_info`` is ignored.
+
+        EXAMPLES:
+
+        The same curve as in the example of
+        :meth:`EllipticChabautyBielliptic.solve`, with the same answer; four
+        `5`-adic points (up to the automorphisms) remain::
+
+            sage: R.<x> = QQ[]
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=5, prec=10, up_to_auto=True)
+            sage: rational_points, other_points = C.solve()    # long time
+            sage: rational_points                               # long time
+            [(-1/2 : -9/8 : 1), (0 : -1 : 1), (1 : -1 : 0)]
+            sage: len(other_points)                             # long time
+            4
+        """
+        return ChabautyBielliptic.solve(self)
+
+
+ChabautyBielliptic._methods = {
+    "elliptic_curve_chabauty": EllipticChabautyBielliptic,
+    "quadratic_chabauty": QuadraticChabautyBielliptic,
+}
