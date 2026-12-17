@@ -403,6 +403,128 @@ def _reduce_point_mod(R, v):
 
 
 # ----------------------------------------------------------------------
+# Two bugs of Sage 10.10 in the p-adic computations
+# ----------------------------------------------------------------------
+#
+# Quadratic Chabauty uses Sage's p-adic heights, sigma functions and Coleman
+# integrals. They fail in two situations, so they are called through the two
+# functions below.
+
+def _forget_monsky_washnitzer_rings():
+    r"""
+    Remove the rings of the Monsky--Washnitzer computations from the cache of
+    Sage, and return the number of rings removed.
+
+    Sage 10.10 keeps these rings in the cache of ``UniqueRepresentation``, with
+    the cubic `Q` as key. If `Q` has the same integer coefficients modulo `p^N`
+    and modulo `p^M`, as it has for `y^2 = x^3 + 6048 x + 578880`, then a
+    computation with another precision gets the ring of an earlier one and
+    stops with ``TypeError: unsupported operand parent(s) for *: 'Ring of
+    integers modulo ...' and 'SpecialCubicQuotientRing ...'``. Whether this
+    happens depends on whether Python has already deleted the first ring. So
+    running :meth:`QuadraticChabautyBielliptic.solve` again with a larger
+    precision, as the error messages suggest, could fail.
+
+    EXAMPLES:
+
+    A ring is unique while it is alive, and the function removes it from the
+    cache::
+
+        sage: from sage.schemes.hyperelliptic_curves.monsky_washnitzer import SpecialCubicQuotientRing
+        sage: B.<t> = PolynomialRing(Integers(11^6))
+        sage: S = SpecialCubicQuotientRing(t^3 + 3*t + 5)
+        sage: SpecialCubicQuotientRing(t^3 + 3*t + 5) is S
+        True
+        sage: _forget_monsky_washnitzer_rings() >= 1
+        True
+        sage: SpecialCubicQuotientRing(t^3 + 3*t + 5) is S
+        False
+
+    The cubic of `E_2` is `y^2 = x^3 + 6048 x + 578880` for the next curve.
+    Both objects exist at the same time, so that the ring of the first one
+    could still be in the cache; without this function, the second computation
+    may fail::
+
+        sage: R.<x> = QQ[]
+        sage: H = HyperellipticCurve(x^6 + 6*x^4 - 18*x^2 + 81)
+        sage: C20 = QuadraticChabautyBielliptic(H, p=11, prec=20)
+        sage: C20._setup_models_and_heights()
+        sage: C17 = QuadraticChabautyBielliptic(H, p=11, prec=17)
+        sage: C17._setup_models_and_heights()
+        sage: (C20.hP2 - C17.hP2).valuation() >= 15
+        True
+    """
+    try:
+        from sage.schemes.hyperelliptic_curves import monsky_washnitzer as mw
+        classes = (mw.SpecialCubicQuotientRing, mw.SpecialHyperellipticQuotientRing,
+                   mw.MonskyWashnitzerDifferentialRing)
+        cache = mw.SpecialCubicQuotientRing.__classcall__.cache
+    except (ImportError, AttributeError):
+        # the internals of Sage have changed; there is nothing to remove
+        return 0
+    # the keys are ((class, arguments...), keywords)
+    keys = [key for key in list(cache)
+            if isinstance(key, tuple) and key and isinstance(key[0], tuple)
+            and key[0] and key[0][0] in classes]
+    removed = 0
+    for key in keys:
+        try:
+            del cache[key]
+            removed += 1
+        except KeyError:
+            # the ring has been deleted by Python in the meantime
+            pass
+    return removed
+
+
+def _retry_with_more_precision(function, prec, tries=6):
+    r"""
+    Return ``function(n)`` for the smallest integer `n \ge` ``prec`` for which
+    Sage does not raise an ``OverflowError``.
+
+    In Sage 10.10, ``padic_height``, ``padic_E2`` and ``padic_sigma`` stop with
+    ``OverflowError: Python int too large to convert to C long`` for some
+    precisions: those for which an internal modulus `p^N` is between `2^{63}`
+    and `2^{64}`. This happens for `p = 19` with ``prec = 16``, for `p = 23`
+    with ``prec`` `= 15, 16` and for `p = 29` with ``prec = 15``, but never for
+    `p = 5, 7, 11, 13`. A larger precision is not a problem, since the result
+    is correct modulo a higher power of `p`.
+
+    EXAMPLES::
+
+        sage: def f(n):
+        ....:     if n < 17:
+        ....:         raise OverflowError("Python int too large to convert to C long")
+        ....:     return n
+        sage: _retry_with_more_precision(f, 15)
+        17
+        sage: _retry_with_more_precision(f, 20)
+        20
+        sage: _retry_with_more_precision(f, 5)
+        Traceback (most recent call last):
+        ...
+        OverflowError: Sage cannot do this p-adic computation with precision 5, ..., 10
+
+    For `p = 23`, Sage 10.10 cannot compute the height with the precision `15`,
+    but the precision is raised::
+
+        sage: R.<x> = QQ[]
+        sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=23, prec=15)
+        sage: C._setup_models_and_heights()
+        sage: C.hP1.precision_absolute() >= 15
+        True
+    """
+    prec = ZZ(prec)
+    for n in range(int(prec), int(prec) + tries):
+        try:
+            return function(ZZ(n))
+        except OverflowError:
+            pass
+    raise OverflowError("Sage cannot do this p-adic computation with precision %s, ..., %s"
+                        % (prec, prec + tries - 1))
+
+
+# ----------------------------------------------------------------------
 # 2-descent over number fields
 # ----------------------------------------------------------------------
 #
@@ -1582,7 +1704,11 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
       over `\QQ`, with `a_i \in \ZZ`
     - ``p`` -- a prime `p \ge 5` of good ordinary reduction for `E_1` and `E_2`,
       or ``None`` (default) for the smallest such prime
-    - ``prec`` -- integer (default: ``20``); the `p`-adic working precision
+    - ``prec`` -- integer (default: ``20``); the `p`-adic working precision, at
+      least `4`. With a small precision, :meth:`solve` usually stops with an
+      error, or leaves more points in the second list; a precision of about
+      `10` or more is needed. The points of the first list are always rational
+      points, because they are checked exactly.
     - ``Omega`` -- list or ``None`` (default); the set `\Omega` (for the
       minimal models). If ``None``, a finite set containing it is computed.
     - ``potential_good_primes`` -- boolean (default: ``True``); if ``True`` and
@@ -1665,6 +1791,20 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         (126, 3)
         sage: [max((P[0] - a).valuation() for a in (2, 9/2, -9/2)) for P in other_points]   # long time
         [3, 3, 3]
+
+    A precision below `4` is refused. The set `\Omega` can be given by hand; if
+    it is too small, a rational point is missing, and the code notices this::
+
+        sage: QuadraticChabautyBielliptic(H, prec=3)
+        Traceback (most recent call last):
+        ...
+        ValueError: prec must be at least 4 (use 10 or more in practice)
+        sage: H = HyperellipticCurve(x^6 + x^2 + 1)
+        sage: C = QuadraticChabautyBielliptic(H, p=5, prec=10, Omega=[0], sieve=False)
+        sage: C.solve()
+        Traceback (most recent call last):
+        ...
+        RuntimeError: the rational point (-1/2 : -9/8 : 1) was not found; the precision is probably too low, or the given Omega is too small
     """
 
     _name = "Quadratic Chabauty (Bianchi-Padurariu)"
@@ -1675,6 +1815,8 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         ChabautyBielliptic.__init__(self, H, method=method, up_to_auto=up_to_auto,
                                     verbose=verbose)
         self.prec = ZZ(prec)
+        if self.prec < 4:
+            raise ValueError("prec must be at least 4 (use 10 or more in practice)")
         self.potential_good_primes = bool(potential_good_primes)
         self.omega_info = bool(omega_info)
         self.sieve = bool(sieve)
@@ -2187,6 +2329,7 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         points of infinite order and their `p`-adic heights.
         """
         p, prec = self.p, self.prec
+        _forget_monsky_washnitzer_rings()
         self.E1m = self.E1.minimal_model()
         self.E2m = self.E2.minimal_model()
         self._iso1 = self.E1.isomorphism_to(self.E1m)
@@ -2197,8 +2340,10 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         self.P2 = self._mordell_weil_over_Q(2)["gens"][0]
         # heights on the minimal models (Sage's heights on non-minimal models
         # are not reliable)
-        self.hP1 = self.E1m.padic_height(p, prec)(self._iso1(self.P1))
-        self.hP2 = self.E2m.padic_height(p, prec)(self._iso2(self.P2))
+        self.hP1 = _retry_with_more_precision(
+            lambda n: self.E1m.padic_height(p, n)(self._iso1(self.P1)), prec)
+        self.hP2 = _retry_with_more_precision(
+            lambda n: self.E2m.padic_height(p, n)(self._iso2(self.P2)), prec)
         self.E1Fp = self.E1.change_ring(self.Fp)
         self.E2Fp = self.E2.change_ring(self.Fp)
         self.m1 = self.E1Fp.abelian_group().exponent()
@@ -2212,14 +2357,19 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         formal logarithms and `\alpha_i = h_p(P_i)/\mathrm{Log}^2(P_i)`.
         """
         p, prec = self.p, self.prec
+        _forget_monsky_washnitzer_rings()
         sigmas, cs = [], []
         for E in (self.E1, self.E2):
-            e2 = E.padic_E2(p, prec, check_hypotheses=False)
+            e2 = _retry_with_more_precision(
+                lambda n: E.padic_E2(p, n, check_hypotheses=False), prec)
             try:
-                sigma = E.padic_sigma(p, prec, E2=e2).truncate()
+                sigma = _retry_with_more_precision(
+                    lambda n: E.padic_sigma(p, n, E2=e2).truncate(), prec)
             except ValueError:
-                e2 = E.padic_E2(p, prec + 5, check_hypotheses=False)
-                sigma = E.padic_sigma(p, prec, E2=e2).truncate()
+                e2 = _retry_with_more_precision(
+                    lambda n: E.padic_E2(p, n, check_hypotheses=False), prec + 5)
+                sigma = _retry_with_more_precision(
+                    lambda n: E.padic_sigma(p, n, E2=e2).truncate(), prec)
             sigmas.append(sigma)
             cs.append((E.a1()**2 + 4 * E.a2() - e2) / 12)
         self.sigma1, self.sigma2 = sigmas
@@ -2343,6 +2493,7 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         and ``t`` is the variable of ``rho``.
         """
         p = self.p
+        _forget_monsky_washnitzer_rings()
         if P[2] != 0:
             Q = self._lift_to_Qp(P)
             xx, yy = self.HQp.local_coord(Q, prec=self.prec)
@@ -2548,6 +2699,10 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         `\mathrm{Log}_i` is a homomorphism `E_i(\QQ_p) \to \QQ_p` whose kernel
         is the torsion subgroup. Return ``None`` if the precision of ``R`` is
         too small.
+
+        The point ``R`` should have all its digits (see :meth:`_lift_to_curve`):
+        the addition of Sage may return the point at infinity for a nonzero
+        point of the kernel of reduction, when the digits are few.
         """
         p, prec = self.p, self.prec
         if R[2] == 0:
@@ -2578,6 +2733,123 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
             x, y = 1 / x, y / x**3
         return min(self.prec, x.precision_absolute(), y.precision_absolute())
 
+    def _lift_to_curve(self, z):
+        r"""
+        Return a point of `X(\QQ_p)` on the curve, known to the full precision
+        ``self.prec``, that is equal to the point ``z`` modulo `p^a`, where `a`
+        is the precision of ``z`` (see :meth:`_padic_point_precision`); return
+        ``None`` if ``z`` is not known modulo `p`.
+
+        The point ``z`` is the result of a `p`-adic computation, so it is on
+        the curve only modulo `p^a`. When Sage adds two points of an elliptic
+        curve over `\QQ_p`, it decides from their digits whether the points are
+        equal or opposite. For example, if `m_i = 5` then `5R = 4R + R` for
+        `R = \phi_i(z)`, and `4R` is very close to `-R`: the sum is a point of
+        the kernel of reduction that is not zero, but with few digits Sage
+        returns the point at infinity. Then the logarithm of `\phi_i(z)` is
+        wrong already in the first digits. This happens when `p` divides `m_i`,
+        and `R` is close to a torsion point. The lifted point has all the
+        digits and agrees with ``z`` modulo `p^a`. This is enough for the
+        logarithm, since it is a homomorphism that is zero on the points
+        congruent to the point at infinity modulo `p^a`.
+
+        EXAMPLES::
+
+            sage: R.<x> = QQ[]
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=5, prec=10)
+            sage: x0, y0 = C.Qp(1/2), C.Qp(9/8)
+            sage: z = C.HQp(x0.add_bigoh(4), y0.add_bigoh(4))
+            sage: C._padic_point_precision(z)
+            4
+            sage: zl = C._lift_to_curve(z)
+            sage: C._padic_point_precision(zl) == C.prec
+            True
+            sage: (zl[1]^2 - C.f(zl[0])).is_zero()
+            True
+            sage: min((zl[0] - x0).valuation(), (zl[1] - y0).valuation())
+            4
+
+        A point near infinity, with the coordinates `u = 1/x` and `v = y/x^3`,
+        and a point that is the point at infinity modulo `5^3`::
+
+            sage: u0 = C.Qp(5 + 5^2)
+            sage: v0 = C.Qp['X'](C.f.list()[::-1])(u0).sqrt()
+            sage: u, v = u0.add_bigoh(5), v0.add_bigoh(5)
+            sage: z = C.HQp(1/u, v/u^3)
+            sage: C._padic_point_precision(z)
+            4
+            sage: zl = C._lift_to_curve(z)
+            sage: (zl[1]^2 - C.f(zl[0])).is_zero()
+            True
+            sage: min((1/zl[0] - u0).valuation(), (zl[1]/zl[0]^3 - v0).valuation()) >= 4
+            True
+            sage: u0 = C.Qp(5^3)
+            sage: v0 = C.Qp['X'](C.f.list()[::-1])(u0).sqrt()
+            sage: u, v = u0.add_bigoh(4), v0.add_bigoh(4)
+            sage: z = C.HQp(1/u, v/u^3)
+            sage: C._padic_point_precision(z)
+            1
+            sage: C._lift_to_curve(z)[2]
+            0
+
+        A point near a Weierstrass point of `X`, where `y` is the local
+        coordinate::
+
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(3*x^6 + 4), p=7, prec=10)
+            sage: y0 = C.Qp(3*7^2)
+            sage: x0 = [r for r, _ in (C.f.change_ring(C.Qp) - y0^2).roots() if ZZ(r) % 7 == 1][0]
+            sage: z = C.HQp(x0.add_bigoh(4), y0.add_bigoh(4))
+            sage: C._padic_point_precision(z)
+            4
+            sage: zl = C._lift_to_curve(z)
+            sage: (zl[1]^2 - C.f(zl[0])).is_zero()
+            True
+            sage: min((zl[0] - x0).valuation(), (zl[1] - y0).valuation()) >= 4
+            True
+        """
+        p, prec, Qp = self.p, self.prec, self.Qp
+        a = self._padic_point_precision(z)
+        if a >= prec or z[2] == 0:
+            return z
+        if a <= 0:
+            return None
+        f = self.f.change_ring(Qp)
+        x, y = z[0] / z[2], z[1] / z[2]**3
+        if x.valuation() < 0:
+            # the chart at infinity: u = 1/x and v = y/x^3 satisfy v^2 = u^6 f(1/u)
+            s, t = 1 / x, y / x**3
+            h = Qp['X'](f.list()[::-1])
+        else:
+            s, t, h = x, y, f
+        # the digits of s and t that are not known are set to zero
+        s0 = Qp(ZZ(s.add_bigoh(a).lift()), prec)
+        t1 = Qp(ZZ(t.add_bigoh(a).lift()), prec)
+        if t.valuation() == 0:
+            # t is a unit: keep s, and take the square root with the right sign
+            t0 = h(s0).sqrt()
+            if (ZZ(t0.lift()) - ZZ(t1.lift())) % p != 0:
+                t0 = -t0
+        else:
+            # near a root of h modulo p, where t is the local coordinate: keep
+            # t, and solve h(s0) = t0^2 by Newton's method (h'(s0) is a unit,
+            # because h has no multiple roots modulo p)
+            t0 = t1
+            dh = h.derivative()
+            for _ in range(2 + prec.nbits()):
+                d = h(s0) - t0**2
+                if d == 0:
+                    break
+                s0 = s0 - d / dh(s0)
+        try:
+            if x.valuation() < 0:
+                if s0 == 0:
+                    # z is the point at infinity modulo p^a
+                    return self.HQp([1, t0, 0])
+                return self.HQp(1 / s0, t0 / s0**3)
+            return self.HQp(s0, t0)
+        except (ArithmeticError, TypeError, ValueError):
+            return None
+
     def _sieve_residues(self, z):
         r"""
         Return what the `p`-adic logarithms say about the point ``z`` of
@@ -2607,13 +2879,35 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
             [(1953123, 9), (3, 9)]
             sage: 5^9 - 2
             1953123
+
+        A point that is known with few digits gives correct residues, also
+        if `p` divides the exponent of `E_i(\GF{p})`: here `E_2(\GF{5})` has `5`
+        points. The point `z` is close to the rational point `(0, 1)`, and
+        the second point is `z` modulo `5^4`. The residue `n_2 \equiv 250` is
+        right modulo `5^4`, while a computation with the four digits only
+        gives `n_2 \equiv 0`::
+
+            sage: x0 = C.Qp(5^3)
+            sage: y0 = C.f(x0).sqrt()
+            sage: y0 = y0 if (y0 - 1).valuation() > 0 else -y0
+            sage: C._sieve_residues(C.HQp(x0, y0))
+            [(71876, 9), (5458375, 10)]
+            sage: C._sieve_residues(C.HQp(x0.add_bigoh(4), y0.add_bigoh(4)))
+            [(1, 3), (250, 4)]
+            sage: 5458375 % 5^4
+            250
         """
         p = self.p
         a = self._padic_point_precision(z)
+        # the logarithms are computed for a point with all the digits
+        zl = self._lift_to_curve(z)
         out = []
         for i, LogP in ((1, self.LogP1), (2, self.LogP2)):
             try:
-                R = self._phi1_Qp(z) if i == 1 else self._phi2_Qp(z)
+                if zl is None:
+                    R = None
+                else:
+                    R = self._phi1_Qp(zl) if i == 1 else self._phi2_Qp(zl)
             except (ArithmeticError, TypeError, ValueError):
                 R = None
             L = None if R is None else self._abelian_log(i, R)
@@ -3053,7 +3347,9 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         for P in self.search_points():
             if not any(_same_point(Q, R) for Q in self._orbit(P) for R in found):
                 raise RuntimeError("the rational point %s was not found; the precision "
-                                   "is probably too low" % (P,))
+                                   "is probably too low%s"
+                                   % (P, "" if self._Omega_input is None
+                                      else ", or the given Omega is too small"))
 
         if self.sieve:
             kept = _PointSet()
