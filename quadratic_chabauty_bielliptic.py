@@ -13,9 +13,13 @@ The main entry point is the class `QuadraticChabautyBielliptic`. A typical use i
     sage: QC = QuadraticChabautyBielliptic(H, 7, prec=20)
     sage: rat_points, other_points = QC.solve()
 
-!!NB!!: This file uses Sage preparser syntax (``^`` for powers, ``R.<x> = ...``,
-        etc.) and must be loaded/attached from within Sage, not imported as a
-        plain Python module.
+This file is plain Python: it imports what it needs from ``sage.all`` and
+writes powers as ``**``. Only the examples above use the syntax of the Sage
+prompt. In Sage, use ``load("quadratic_chabauty_bielliptic.py")`` or
+``from quadratic_chabauty_bielliptic import QuadraticChabautyBielliptic``.
+A ``.py`` file is never preparsed, not even by ``load``. So in a plain Python
+script, give ``p`` as a Sage integer, for example ``ZZ(7)``: with the Python
+integer ``7``, the constructor fails.
 
 The curve is `X: y^2 = f(x)` with `f = a_6 x^6 + a_4 x^4 + a_2 x^2 + a_0`,
 `a_i \in \ZZ`, and the two associated elliptic curves
@@ -953,12 +957,14 @@ class QuadraticChabautyBielliptic:
             rho, Q, xx, yy, t = self._rho_for_disc(P)
             rho_list.append(rho)
 
-            M = rho.prec()
             epsilon = min([self.alpha1.valuation(), -2 * self.m1.valuation(self.p),
                            self.alpha2.valuation(), -2 * self.m2.valuation(self.p)])
-            N = M - RR(log(M) / log(self.p)).floor() - RR(log(M - 1) / log(self.p)).floor() + epsilon
 
             for l in range(self.size_Omega):
+                # M and N are computed again for each omega, so that a loss of
+                # precision found for one omega is not used for the next one
+                M = rho.prec()
+                N = M - RR(log(M) / log(self.p)).floor() - RR(log(M - 1) / log(self.p)).floor() + epsilon
                 omega = self.Omega[l]
                 rhoomega = rho - omega
                 k = min(rhoomega[i].valuation(self.p) for i in range(M))
@@ -966,8 +972,13 @@ class QuadraticChabautyBielliptic:
                 rhoomega_new = 0
                 deg = rhoomega.degree()
                 if deg < M - 1:
+                    # the last coefficients are zero, maybe only modulo some
+                    # power of p (Sage does not count such coefficients in the
+                    # degree); rho - omega is not known beyond that power
+                    dropped = rhoomega.list()[deg + 1:M]
                     M = deg + 1
                     N = M - RR(log(M) / log(self.p)).floor() - RR(log(M - 1) / log(self.p)).floor() + epsilon
+                    N = min([N] + [c.precision_absolute() + k for c in dropped])
                 for j in range(M):
                     if rhoomega[j].valuation() >= N - k:
                         continue

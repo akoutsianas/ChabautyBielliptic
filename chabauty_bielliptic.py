@@ -30,7 +30,8 @@ Two methods are available. Choose one with the argument ``method`` of
   :class:`QuadraticChabautyBielliptic` object (Bianchi and Padurariu
   [BP2024]_). When `E_1(\QQ)` and `E_2(\QQ)` have rank `1`, it computes the
   `p`-adic points of `X` where a quadratic Chabauty function takes its values
-  in a finite set `\Omega`.
+  in a finite set `\Omega`. Then the Mordell--Weil sieve [BS2010]_ rules out
+  the `p`-adic points that are not rational, whenever it can.
 
 With both methods, ``solve()`` first checks whether `E_1(\QQ)` or `E_2(\QQ)`
 has rank `0`. In that case `X(\QQ)` is the preimage of finitely many torsion
@@ -90,12 +91,18 @@ REFERENCES:
 .. [BD2018] J. S. Balakrishnan and N. Dogra, *Quadratic Chabauty and rational
    points I: p-adic heights*, Duke Math. J. 167 (2018), 1981--2038.
 
+.. [BS2010] N. Bruin and M. Stoll, *The Mordell--Weil sieve: proving
+   non-existence of rational points on curves*, LMS J. Comput. Math. 13
+   (2010), 272--306.
+
 The quadratic Chabauty part follows the code of F. Bianchi,
 https://github.com/bianchifrancesca/QC_bielliptic .
 """
 
 import itertools
+import math
 import warnings
+from array import array
 from pathlib import Path
 
 from sage.all import (QQ, ZZ, RR, GF, Qp, Qq, O, Infinity, Integer,
@@ -327,6 +334,72 @@ def _independent_points(E, points, tol=1e-8):
         if M.determinant() > tol * scale:
             basis.append(P)
     return basis
+
+
+# ----------------------------------------------------------------------
+# Elliptic curves over small prime fields (for the Mordell-Weil sieve)
+# ----------------------------------------------------------------------
+#
+# The Mordell-Weil sieve needs thousands of additions on E(F_v) for many
+# small primes v. Python integers are much faster for this than Sage's points.
+
+def _ec_add_mod(P, Q, c, v):
+    r"""
+    Return `P + Q` on the elliptic curve `y^2 = x^3 + c_0 x^2 + c_1 x + c_2`
+    over `\GF{v}`, where `v` is an odd prime.
+
+    A point is a pair of integers in `[0, v)`, or ``None`` for the point at
+    infinity.
+
+    EXAMPLES::
+
+        sage: E = EllipticCurve(GF(7), [0, 2, 0, 1, 1])
+        sage: E(0, 1) + E(3, 0), E(0, 1) + E(0, 1)
+        ((6 : 1 : 1), (0 : 6 : 1))
+        sage: _ec_add_mod((0, 1), (3, 0), (2, 1, 1), 7), _ec_add_mod((0, 1), (0, 1), (2, 1, 1), 7)
+        ((6, 1), (0, 6))
+        sage: _ec_add_mod((0, 1), (0, 6), (2, 1, 1), 7) is None
+        True
+    """
+    if P is None:
+        return Q
+    if Q is None:
+        return P
+    x1, y1 = P
+    x2, y2 = Q
+    if x1 == x2:
+        if (y1 + y2) % v == 0:
+            return None
+        lam = (3 * x1 * x1 + 2 * c[0] * x1 + c[1]) * pow(2 * y1, -1, v) % v
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, -1, v) % v
+    x3 = (lam * lam - c[0] - x1 - x2) % v
+    return (x3, (lam * (x1 - x3) - y1) % v)
+
+
+def _reduce_point_mod(R, v):
+    r"""
+    Return the reduction modulo the prime `v` of the rational point ``R`` of an
+    elliptic curve with integral coefficients: a pair of integers in `[0, v)`,
+    or ``None`` for the point at infinity.
+
+    EXAMPLES::
+
+        sage: E = EllipticCurve([0, -2, 0, -7, 4])
+        sage: P = 3 * E(0, 2); P
+        (-14048/6561 : 29350/531441 : 1)
+        sage: _reduce_point_mod(P, 101), E.change_ring(GF(101))(P)
+        ((78, 26), (78 : 26 : 1))
+        sage: _reduce_point_mod(P, 3) is None
+        True
+    """
+    if R.is_zero():
+        return None
+    x, y = QQ(R[0] / R[2]), QQ(R[1] / R[2])
+    if x.denominator() % v == 0:
+        return None
+    return (int(x.numerator() * x.denominator().inverse_mod(v) % v),
+            int(y.numerator() * y.denominator().inverse_mod(v) % v))
 
 
 # ----------------------------------------------------------------------
@@ -1520,14 +1593,20 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
     - ``omega_info`` -- boolean (default: ``False``); if ``True``, the output of
       :meth:`solve` is split according to the elements of `\Omega`
     - ``up_to_auto``, ``verbose`` -- see :class:`ChabautyBielliptic`
+    - ``sieve`` -- boolean (default: ``True``); if ``True``, :meth:`solve` uses
+      the Mordell--Weil sieve (see :meth:`mordell_weil_sieve`) to rule out the
+      `p`-adic points that are not recognised as rational points
+    - ``sieve_bound`` -- integer (default: ``2000``); the sieve uses the primes
+      `v \le` ``sieve_bound`` of good reduction as auxiliary primes
 
     EXAMPLES:
 
     The curve with LMFDB label 322624.b.322624.1, from the table in [BP2024]_,
     Section 4.5. It has 8 rational points. [BP2024]_ prove this with
-    quadratic Chabauty alone at `p = 3`; Sage's `p`-adic sigma function needs
-    `p \ge 5`, and at `p = 7` some `p`-adic points remain, which would need the
-    Mordell--Weil sieve::
+    quadratic Chabauty alone at `p = 3`. Sage's `p`-adic sigma function needs
+    `p \ge 5`. At `p = 7`, quadratic Chabauty leaves 20 points of `X(\QQ_7)`
+    that are not rational points, and the Mordell--Weil sieve rules them all
+    out. So the 8 points are all the rational points::
 
         sage: R.<x> = QQ[]
         sage: H = HyperellipticCurve(x^6 - 2*x^4 - 7*x^2 + 4)
@@ -1544,7 +1623,10 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
          (1 : 1 : 0),
          (9/4 : -439/64 : 1),
          (9/4 : 439/64 : 1)]
-        sage: len(other_points)                             # long time
+        sage: other_points                                  # long time
+        []
+        sage: C = QuadraticChabautyBielliptic(H, prec=15, sieve=False)
+        sage: len(C.solve()[1])                             # long time
         20
 
     [FW1999]_, Example 3.2, which is also solved by elliptic Chabauty (see
@@ -1554,9 +1636,25 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         sage: C = QuadraticChabautyBielliptic(H, prec=15)
         sage: rational_points, other_points = C.solve()
         sage: C.p, len(rational_points), len(other_points)
-        (7, 12, 88)
+        (7, 12, 0)
 
-    A curve where `E_2` is not minimal at `3`::
+    For `y^2 = 3x^6 + 4`, the curves `E_1: y^2 = x^3 + 36` and
+    `E_2: y^2 = x^3 + 48` have `j`-invariant `0`. They are ordinary at `p`
+    only if `p \equiv 1 \bmod 3`. For such `p`, Sage 10.10 compares points of
+    `X(\GF{p})` wrongly (see :meth:`_residue_discs`). The points `(\pm 1, 0)`
+    of `X(\GF{7})` have `y = 0`, where the old code lost residue discs::
+
+        sage: H = HyperellipticCurve(3*x^6 + 4)
+        sage: C = QuadraticChabautyBielliptic(H, p=7, prec=15)
+        sage: C.solve()
+        ([(-2 : -14 : 1), (-2 : 14 : 1), (0 : -2 : 1), (0 : 2 : 1), (2 : -14 : 1), (2 : 14 : 1)],
+         [])
+
+    A curve where `E_2` is not minimal at `3`. Quadratic Chabauty leaves 644
+    points of `X(\QQ_{11})` up to the automorphisms. The sieve rules out all
+    but three of them. These three are `11`-adically very close to rational
+    points, so the sieve cannot rule them out (see
+    :meth:`mordell_weil_sieve`)::
 
         sage: H = HyperellipticCurve(x^6 + 6*x^4 - 18*x^2 + 81)
         sage: C = QuadraticChabautyBielliptic(H, prec=15, up_to_auto=True)
@@ -1564,18 +1662,24 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         sage: rational_points                               # long time
         [(-9/2 : -819/8 : 1), (-2 : -13 : 1), (0 : -9 : 1), (1 : -1 : 0)]
         sage: len(C.Omega), len(other_points)               # long time
-        (126, 644)
+        (126, 3)
+        sage: [max((P[0] - a).valuation() for a in (2, 9/2, -9/2)) for P in other_points]   # long time
+        [3, 3, 3]
     """
 
     _name = "Quadratic Chabauty (Bianchi-Padurariu)"
 
     def __init__(self, H, p=None, prec=20, Omega=None, potential_good_primes=True,
-                 omega_info=False, up_to_auto=False, verbose=False, method=None):
+                 omega_info=False, up_to_auto=False, verbose=False, sieve=True,
+                 sieve_bound=2000, method=None):
         ChabautyBielliptic.__init__(self, H, method=method, up_to_auto=up_to_auto,
                                     verbose=verbose)
         self.prec = ZZ(prec)
         self.potential_good_primes = bool(potential_good_primes)
         self.omega_info = bool(omega_info)
+        self.sieve = bool(sieve)
+        self.sieve_bound = ZZ(sieve_bound)
+        self._sieve_data = None
         self._Omega_input = None if Omega is None else list(Omega)
         if p is None:
             p = self._choose_prime()
@@ -2130,7 +2234,10 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
             mP = ordP * P
             z = self.Qp(-(mP[0] / mP[1]))
             LogP = 1 / ordP * Log(z) + O(p**prec)
-            logs.append(Qp(p, prec - LogP.valuation())(LogP))
+            logs.append(LogP)
+        # Log(P_1), Log(P_2) modulo p^prec, for the Mordell-Weil sieve
+        self.LogP1, self.LogP2 = logs
+        logs = [Qp(p, prec - L.valuation())(L) for L in logs]
         self.alpha1 = self.hP1 / logs[0]**2
         self.alpha2 = self.hP2 / logs[1]**2
 
@@ -2330,15 +2437,21 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         for P in self.discs:
             rho, Q, xx, yy, t = self._rho_for_disc(P)
             self.rho_list.append(rho)
-            M = rho.prec()
-            N = bound_N(M)
             for l, omega in enumerate(self.Omega):
+                # M and N are computed again for each omega, so that a loss of
+                # precision found for one omega is not used for the next one
+                M = rho.prec()
+                N = bound_N(M)
                 rhoomega = rho - omega
                 k = min(rhoomega[j].valuation(p) for j in range(M))
                 rhoomega = (p**(-k) * rhoomega).truncate()
                 if rhoomega.degree() < M - 1:
+                    # the last coefficients are zero, maybe only modulo some
+                    # power of p (Sage does not count such coefficients in the
+                    # degree); rho - omega is not known beyond that power
+                    dropped = rhoomega.list()[rhoomega.degree() + 1:M]
                     M = rhoomega.degree() + 1
-                    N = bound_N(M)
+                    N = min([bound_N(M)] + [c.precision_absolute() + k for c in dropped])
                 poly = Rt(0)
                 for j in range(M):
                     if rhoomega[j].valuation() >= N - k:
@@ -2418,6 +2531,490 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         return None
 
     # ------------------------------------------------------------------
+    # The Mordell-Weil sieve
+    # ------------------------------------------------------------------
+
+    # the sieve lifts the modulus by the prime powers up to this bound ...
+    _sieve_max_prime_power = 64
+    # ... while the number of candidates stays below this bound
+    _sieve_max_candidates = 10**5
+
+    def _abelian_log(self, i, R):
+        r"""
+        Return `\mathrm{Log}_i(R) = \mathrm{Log}(mR)/m` modulo `p^{\mathrm{prec}}`
+        for the point ``R`` of `E_i(\QQ_p)`, where `m` is the exponent of
+        `E_i(\GF{p})` and `\mathrm{Log}` is the formal logarithm of `E_i`.
+
+        `\mathrm{Log}_i` is a homomorphism `E_i(\QQ_p) \to \QQ_p` whose kernel
+        is the torsion subgroup. Return ``None`` if the precision of ``R`` is
+        too small.
+        """
+        p, prec = self.p, self.prec
+        if R[2] == 0:
+            return self.Qp(0, prec)
+        m = self.m1 if i == 1 else self.m2
+        Log = self.Log1 if i == 1 else self.Log2
+        try:
+            mR = m * R
+            if mR[2] == 0:
+                return self.Qp(0, prec)
+            w = -mR[0] / mR[1]
+            if w.valuation() < 1:
+                return None
+            # Log is correct modulo p^(prec + v_p(m)) on p Z_p
+            return (Log(w) + O(p**(prec + m.valuation(p)))) / m
+        except (ArithmeticError, TypeError, ValueError):
+            return None
+
+    def _padic_point_precision(self, z):
+        r"""
+        Return an integer `a` such that the point ``z`` of `X(\QQ_p)` is known
+        modulo `p^a` in a local coordinate of its residue disc.
+        """
+        if z[2] == 0:
+            return self.prec
+        x, y = z[0] / z[2], z[1] / z[2]**3
+        if x.valuation() < 0:
+            x, y = 1 / x, y / x**3
+        return min(self.prec, x.precision_absolute(), y.precision_absolute())
+
+    def _sieve_residues(self, z):
+        r"""
+        Return what the `p`-adic logarithms say about the point ``z`` of
+        `X(\QQ_p)`, if ``z`` is rational.
+
+        If `z` is rational, then `\phi_i(z) = n_i P_i + T_i` with `n_i \in \ZZ`
+        and `T_i \in E_i(\QQ)_{\mathrm{tors}}`, so that
+        `n_i = \mathrm{Log}_i(\phi_i(z)) / \mathrm{Log}_i(P_i)`.
+
+        OUTPUT: ``None`` if one of these quotients is not in `\ZZ_p`, so that
+        `z` is not rational. Otherwise a list ``[(c1, k1), (c2, k2)]`` with
+        `n_i \equiv c_i \bmod p^{k_i}` (and `k_i = 0` if nothing is known).
+
+        EXAMPLES:
+
+        For the rational point `z = (1/2, 9/8)` of `y^2 = x^6 + x^2 + 1`,
+        `\phi_1(z) = -2P_1` and `\phi_2(z) = 3P_2`. The residues are known
+        modulo `5^9`::
+
+            sage: R.<x> = QQ[]
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=5, prec=10)
+            sage: C._setup_models_and_heights(); C._setup_alphas()
+            sage: z = C.H(1/2, 9/8)
+            sage: C.phi1(z) == -2*C.P1, C.phi2(z) == 3*C.P2
+            (True, True)
+            sage: C._sieve_residues(C.HQp(1/2, 9/8))
+            [(1953123, 9), (3, 9)]
+            sage: 5^9 - 2
+            1953123
+        """
+        p = self.p
+        a = self._padic_point_precision(z)
+        out = []
+        for i, LogP in ((1, self.LogP1), (2, self.LogP2)):
+            try:
+                R = self._phi1_Qp(z) if i == 1 else self._phi2_Qp(z)
+            except (ArithmeticError, TypeError, ValueError):
+                R = None
+            L = None if R is None else self._abelian_log(i, R)
+            if L is None:
+                out.append((ZZ(0), ZZ(0)))
+                continue
+            n = L / LogP
+            # z is known modulo p^a, so Log_i(phi_i(z)) is known modulo p^a,
+            # and n is known modulo p^k
+            k = ZZ(min(n.precision_absolute(), a - LogP.valuation(), self.prec))
+            if n.precision_relative() > 0 and n.valuation() < min(0, k):
+                return None
+            if k <= 0:
+                out.append((ZZ(0), ZZ(0)))
+            else:
+                out.append((ZZ(n.lift()) % p**k, k))
+        return out
+
+    def _sieve_setup(self):
+        r"""
+        Return the data of the Mordell--Weil sieve that do not depend on the
+        points: the torsion points of `E_1(\QQ)` and `E_2(\QQ)`, the data at the
+        auxiliary primes and at `p` (see :meth:`_sieve_record`), and the primes
+        `q` by which the sieve multiplies its modulus.
+        """
+        if self._sieve_data is not None:
+            return self._sieve_data
+        if not hasattr(self, "LogP1"):
+            self._setup_models_and_heights()
+            self._setup_alphas()
+        p = self.p
+        a0, a2, a4, a6 = (int(a) for a in (self.a0, self.a2, self.a4, self.a6))
+        data = {"a0": a0, "a2": a2, "a4": a4, "a6": a6,
+                # E_1 and E_2 as y^2 = x^3 + c_0 x^2 + c_1 x + c_2
+                "curves": ((a4, a2 * a6, a0 * a6**2), (a2, a0 * a4, a0**2 * a6)),
+                "gens": (self.P1, self.P2),
+                "torsion": (self._mordell_weil_over_Q(1)["torsion"],
+                            self._mordell_weil_over_Q(2)["torsion"])}
+        self._sieve_data = data
+        # the primes of bad reduction of X, E_1 or E_2
+        bad = (2 * self.a0 * self.a6 * self.f.discriminant()
+               * self.E1.discriminant() * self.E2.discriminant())
+        data["records"] = [self._sieve_record(v) for v in prime_range(3, self.sieve_bound + 1)
+                           if v != p and bad % v != 0]
+        data["p_record"] = None if bad % p == 0 else self._sieve_record(p, tables=True)
+        records = data["records"] + ([data["p_record"]] if data["p_record"] else [])
+        # the moduli q^j (q a prime, q != p) by which the sieve lifts: those
+        # that divide the prime-to-p part of the order of P_1 or P_2 modulo v,
+        # for some v
+        lifts = []
+        for qj in range(2, self._sieve_max_prime_power + 1):
+            qj = ZZ(qj)
+            if not qj.is_prime_power() or qj % p == 0:
+                continue
+            if any(e % qj == 0 for rec in records for e in rec["eprime"]):
+                lifts.append(int(qj.prime_divisors()[0]))
+        data["lifts"] = lifts
+        self._print("Mordell-Weil sieve: %s auxiliary primes v <= %s"
+                    % (len(data["records"]), self.sieve_bound))
+        return data
+
+    def _sieve_record(self, v, tables=False):
+        r"""
+        Return the data of the Mordell--Weil sieve at the prime ``v``, as a
+        dictionary: the orders ``e`` of `P_1` and `P_2` in `E_i(\GF{v})`, the
+        exponents ``alpha`` of their `p`-parts and their prime-to-`p` parts
+        ``eprime``.
+
+        The conditions at `v` (see :meth:`_sieve_index`) are computed only when
+        they are needed. With ``tables=True``, the record also contains the
+        tables of :meth:`_sieve_tables`.
+        """
+        data = self._sieve_data
+        e = []
+        for c, P in zip(data["curves"], data["gens"]):
+            Pv = _reduce_point_mod(P, v)
+            if Pv is None:
+                e.append(ZZ(1))
+            else:
+                E = pari.ellinit([0, c[0], 0, c[1], c[2]], v)
+                e.append(ZZ(pari.ellorder(E, list(Pv))))
+        alpha = tuple(int(ei.valuation(self.p)) for ei in e)
+        eprime = [ei // self.p**a for ei, a in zip(e, alpha)]
+        rec = {"v": int(v), "e": tuple(int(ei) for ei in e), "alpha": alpha,
+               "eprime": tuple(int(ei) for ei in eprime),
+               "eprime_factors": tuple({int(q): int(m) for q, m in ei.factor()}
+                                       for ei in eprime),
+               "index": None, "cache": {}}
+        if tables:
+            rec["tables"] = self._sieve_tables(rec)
+        return rec
+
+    def _sieve_tables(self, rec):
+        r"""
+        Return, for `i = 1, 2`, a dictionary that maps the point `kP_i` of
+        `E_i(\GF{v})` to `k`, for `0 \le k < e_i`.
+        """
+        v = rec["v"]
+        data = self._sieve_data
+        tables = []
+        for c, P, e in zip(data["curves"], data["gens"], rec["e"]):
+            c = tuple(ci % v for ci in c)
+            Pv = _reduce_point_mod(P, v)
+            table = {None: 0}
+            Q, k = Pv, 1
+            while Q is not None:
+                table[Q] = k
+                Q = _ec_add_mod(Q, Pv, c, v)
+                k += 1
+            if len(table) != e:
+                raise RuntimeError("wrong order of a generator modulo %s" % v)
+            tables.append(table)
+        return tables
+
+    def _sieve_X_points(self, v):
+        r"""
+        Return the points of `X(\GF{v})`: pairs ``(x, y)`` of integers, and
+        ``("inf", Y)`` for the points `(1 : Y : 0)` at infinity.
+
+        EXAMPLES::
+
+            sage: R.<x> = QQ[]
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=5)
+            sage: [rec["v"] for rec in C._sieve_setup()["records"][:5]]
+            [3, 7, 11, 13, 17]
+            sage: [len(C._sieve_X_points(v)) for v in (3, 7, 11, 13, 17)]
+            [6, 8, 16, 20, 24]
+            sage: [len(C.H.change_ring(GF(v)).points()) for v in (3, 7, 11, 13, 17)]
+            [6, 8, 16, 20, 24]
+        """
+        data = self._sieve_data
+        a0, a2, a4, a6 = (data[k] % v for k in ("a0", "a2", "a4", "a6"))
+        sqrt = [None] * v
+        for s in range((v + 1) // 2):
+            sqrt[s * s % v] = s
+        pts = []
+        for x in range(v):
+            u = x * x % v
+            s = sqrt[(((a6 * u + a4) * u + a2) * u + a0) % v]
+            if s is not None:
+                pts.append((x, s))
+                if s:
+                    pts.append((x, v - s))
+        s = sqrt[a6]
+        if s is not None:
+            # a6 is not 0 modulo v
+            pts += [("inf", s), ("inf", v - s)]
+        return pts
+
+    def _sieve_phis(self, pt, v):
+        r"""
+        Return `\phi_1(pt)` and `\phi_2(pt)` for a point ``pt`` of `X(\GF{v})`,
+        written as in :meth:`_sieve_X_points`.
+        """
+        a0, a6 = self._sieve_data["a0"], self._sieve_data["a6"]
+        if pt[0] == "inf":
+            return None, (0, a0 * pt[1] % v)
+        x, y = pt
+        f1 = (a6 * x * x % v, a6 * y % v)
+        if x == 0:
+            return f1, None
+        ix = pow(x, -1, v)
+        ix2 = ix * ix % v
+        return f1, (a0 * ix2 % v, a0 * y * ix2 * ix % v)
+
+    def _sieve_index(self, rec, points=None):
+        r"""
+        Return the conditions of the Mordell--Weil sieve at the prime `v` of
+        the record ``rec``.
+
+        These conditions are the tuples `(i, j, d_1, d_2)` for which some point
+        `x` of `X(\GF{v})` (or of ``points``) satisfies
+        `\phi_1(x) = d_1 P_1 + T_{1,i}` and `\phi_2(x) = d_2 P_2 + T_{2,j}`,
+        with `0 \le d_k < e_k`. Here `T_{k,i}` is the `i`-th torsion point of
+        `E_k(\QQ)`.
+
+        OUTPUT: a dictionary. The value at the key `(r_1, r_2)` is an array of
+        the integers `(t e_1 + d_1) e_2 + d_2`, `t = i n_2 + j`, for the tuples
+        with `d_k \equiv r_k \bmod p^{\alpha_k}`, where `n_2` is the number of
+        torsion points of `E_2(\QQ)`. (Integers take much less memory than
+        tuples.)
+        """
+        v = rec["v"]
+        data = self._sieve_data
+        curves = [tuple(c % v for c in cs) for cs in data["curves"]]
+        tables = rec["tables"] if "tables" in rec else self._sieve_tables(rec)
+        neg_torsion = []
+        for torsion in data["torsion"]:
+            lst = []
+            for T in torsion:
+                Tv = _reduce_point_mod(T, v)
+                lst.append(None if Tv is None else (Tv[0], -Tv[1] % v))
+            neg_torsion.append(lst)
+        if points is None:
+            points = self._sieve_X_points(v)
+        pa = [int(self.p)**a for a in rec["alpha"]]
+        e1, e2 = rec["e"]
+        n2 = len(neg_torsion[1])
+        codes = {}
+        for pt in points:
+            f1, f2 = self._sieve_phis(pt, v)
+            d1s = [(i, tables[0].get(_ec_add_mod(f1, T, curves[0], v)))
+                   for i, T in enumerate(neg_torsion[0])]
+            d2s = [(j, tables[1].get(_ec_add_mod(f2, T, curves[1], v)))
+                   for j, T in enumerate(neg_torsion[1])]
+            for i, d1 in d1s:
+                if d1 is None:
+                    continue
+                for j, d2 in d2s:
+                    if d2 is not None:
+                        codes.setdefault((d1 % pa[0], d2 % pa[1]), set()).add(
+                            ((i * n2 + j) * e1 + d1) * e2 + d2)
+        return {key: array("q", sorted(s)) for key, s in codes.items()}
+
+    def _sieve_projection(self, rec, residues, h):
+        r"""
+        Return the conditions at the prime `v` of the record ``rec`` that
+        matter for the residues ``residues`` `= [(c_1, k_1), (c_2, k_2)]` and
+        the moduli ``h`` `= (h_1, h_2)`.
+
+        OUTPUT: the set of the integers `(t h_1 + (d_1 \bmod h_1)) h_2 +
+        (d_2 \bmod h_2)` for the conditions `(i, j, d_1, d_2)` at `v` (see
+        :meth:`_sieve_index`) with `d_k \equiv c_k \bmod p^{\min(\alpha_k, k_k)}`.
+        """
+        if rec["index"] is None:
+            rec["index"] = self._sieve_index(rec)
+        index = rec["index"]
+        alpha = rec["alpha"]
+        e1, e2 = rec["e"]
+        h1, h2 = h
+
+        def project(arrays):
+            S = set()
+            for codes in arrays:
+                for c in codes:
+                    c, d2 = divmod(c, e2)
+                    t, d1 = divmod(c, e1)
+                    S.add((t * h1 + d1 % h1) * h2 + d2 % h2)
+            return S
+
+        if alpha == (0, 0):
+            # these conditions do not depend on the point
+            if h not in rec["cache"]:
+                rec["cache"][h] = project(index.values())
+            return rec["cache"][h]
+        p = int(self.p)
+        g = [p**min(a, k) for a, (c, k) in zip(alpha, residues)]
+        cs = tuple(int(c % gk) for (c, k), gk in zip(residues, g))
+        if all(k >= a for a, (c, k) in zip(alpha, residues)):
+            keys = [cs]
+        else:
+            keys = [key for key in index if key[0] % g[0] == cs[0] and key[1] % g[1] == cs[1]]
+        return project(index[key] for key in keys if key in index)
+
+    def _sieve_point(self, z, lift=True):
+        r"""
+        Return ``True`` if the Mordell--Weil sieve proves that the point ``z``
+        of `X(\QQ_p)` is not rational.
+
+        See :meth:`mordell_weil_sieve`. With ``lift=False``, only the modulus
+        `p^k` is used, with the auxiliary primes whose conditions are already
+        computed: this is a quick test.
+        """
+        residues = self._sieve_residues(z)
+        if residues is None:
+            return True
+        data = self._sieve_setup()
+        records = data["records"]
+        if not lift:
+            records = [rec for rec in records if rec["index"] is not None]
+        # the condition at p: the reduction of z modulo p
+        if data["p_record"] is not None:
+            key = _point_key(z)
+            if key is not None:
+                zbar = ("inf", int(key[1])) if key[0] == "infinity" else (int(key[0]), int(key[1]))
+                rec = dict(data["p_record"], cache={})
+                rec["index"] = self._sieve_index(rec, [zbar])
+                records = [rec] + records
+        n1, n2 = (len(T) for T in data["torsion"])
+        # a candidate (t, b_1, b_2) stands for (T_{1,i}, T_{2,j}) and the
+        # classes of n_1, n_2 modulo p^k B, with t = i n_2 + j, n_k = b_k mod B
+        # and n_k = c_k mod p^k
+        candidates = {(t, 0, 0) for t in range(n1 * n2)}
+        # the modulus p^k: only the conditions with alpha != (0, 0) matter
+        for rec in records:
+            if rec["alpha"] != (0, 0) or rec["v"] == self.p:
+                S = self._sieve_projection(rec, residues, (1, 1))
+                candidates = {c for c in candidates if c[0] in S}
+                if not candidates:
+                    return True
+        if not lift:
+            return False
+        # the moduli p^k B, with B = q_1 q_2 ... q_s
+        B, exponents = 1, {}
+        for q in data["lifts"]:
+            if len(candidates) * q**2 > self._sieve_max_candidates:
+                break
+            candidates = {(t, b1 + B * s1, b2 + B * s2) for (t, b1, b2) in candidates
+                          for s1 in range(q) for s2 in range(q)}
+            vq = exponents.get(q, 0)
+            exponents[q] = vq + 1
+            B *= q
+            for rec in records:
+                if all(f.get(q, 0) <= vq for f in rec["eprime_factors"]):
+                    # the condition at v has not changed
+                    continue
+                h1, h2 = math.gcd(B, rec["eprime"][0]), math.gcd(B, rec["eprime"][1])
+                S = self._sieve_projection(rec, residues, (h1, h2))
+                candidates = {c for c in candidates
+                              if (c[0] * h1 + c[1] % h1) * h2 + c[2] % h2 in S}
+                if not candidates:
+                    return True
+        return False
+
+    def mordell_weil_sieve(self, points):
+        r"""
+        Return the points of ``points`` that the Mordell--Weil sieve cannot
+        rule out as rational points.
+
+        INPUT:
+
+        - ``points`` -- a list of points of `X(\QQ_p)`, for instance the second
+          list returned by :meth:`solve` with ``sieve=False``
+
+        OUTPUT: the points of ``points`` that may be rational. Every point
+        that is not in this list is proved not to be rational.
+
+        ALGORITHM:
+
+        This is the Mordell--Weil sieve of [BS2010]_, used as in [BP2024]_,
+        Section 4, with `E_1 \times E_2` in place of the Jacobian of `X`
+        ([BP2024]_, Remark 4.2). Let `P_i` generate `E_i(\QQ)` modulo its
+        torsion subgroup `T_i`. If a point `z` is rational, then
+        `\phi_i(z) = n_i P_i + t_i` with `n_i \in \ZZ` and `t_i \in T_i`.
+
+        1. The `p`-adic logarithm gives
+           `n_i = \mathrm{Log}_i(\phi_i(z)) / \mathrm{Log}_i(P_i)`. If this is
+           not in `\ZZ_p`, then `z` is not rational. Otherwise it gives
+           `n_i` modulo `p^{k_i}`, where `k_i` depends on the precision of `z`.
+
+        2. Let `v \ne p` be a prime `\le` ``sieve_bound`` of good reduction for
+           `X`, `E_1` and `E_2`, and let `e_i` be the order of `P_i` in
+           `E_i(\GF{v})`. The reduction of `z` lies in `X(\GF{v})`, so that
+           `(n_1 P_1 + t_1, n_2 P_2 + t_2)` reduces to a point of
+           `(\phi_1, \phi_2)(X(\GF{v}))`. This is a condition on `n_i` modulo
+           `e_i` and on `t_1, t_2`. At `v = p`, the reduction of `z` itself is
+           known, and gives a condition of the same kind.
+
+        3. Let `L_i = p^{k_i} B`. The sieve looks for the classes of `n_i`
+           modulo `L_i`, and for `t_1, t_2`, that satisfy all these conditions
+           (at `v`, those on `n_i` modulo `\gcd(L_i, e_i)`). When no class is
+           left, `z` is not rational. The sieve starts with `B = 1`, and
+           takes for `B` the prime-to-`p` part of `\mathrm{lcm}(1, 2, \dots,
+           m)` for `m = 2, 3, 4, \dots` (for instance `B = 2, 6, 12, 60, \dots`
+           if `p \ge 7`). It skips the prime powers that divide no `e_i`, and
+           stops at `m = 64`, or when there are more than `10^5` classes.
+
+        A point that is `p`-adically very close to a rational point is
+        usually not ruled out, because it satisfies the same conditions as
+        this rational point for all but very few primes `v`. In that case,
+        :meth:`solve` with another prime `p` may help: a rational point
+        survives the sieve for every `p`.
+
+        EXAMPLES:
+
+        Quadratic Chabauty at `p = 5` for `y^2 = x^6 + x^2 + 1` gives 16
+        points of `X(\QQ_5)` that are not rational points. The sieve rules
+        them all out, so the 8 points found are all the rational points::
+
+            sage: R.<x> = QQ[]
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=5, prec=10, sieve=False)
+            sage: rational_points, other_points = C.solve()
+            sage: len(rational_points), len(other_points)
+            (8, 16)
+            sage: C.mordell_weil_sieve(other_points)
+            []
+
+        The rational points are never ruled out::
+
+            sage: len(C.mordell_weil_sieve([C.HQp(1/2, 9/8), C.HQp(0, -1)]))
+            2
+        """
+        self._sieve_setup()
+        ruled_out, kept = _PointSet(), _PointSet()
+        survivors = []
+        for z in points:
+            if z in ruled_out:
+                continue
+            if z not in kept:
+                if self._sieve_point(z):
+                    for w in self._orbit(z):
+                        ruled_out.add(w)
+                    continue
+                for w in self._orbit(z):
+                    kept.add(w)
+            survivors.append(z)
+        self._print("Mordell-Weil sieve: %s of %s points are left"
+                    % (len(survivors), len(points)))
+        return survivors
+
+    # ------------------------------------------------------------------
     # Putting it together
     # ------------------------------------------------------------------
 
@@ -2435,7 +3032,7 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
             self.Omega = [self.Qp(w) for w in self._Omega_input]
         self._find_points()
 
-        rational, other = [], []
+        rational, other, rational_padic = [], [], []
         for pts in self.points:
             rat_l, oth_l = [], []
             for P in pts:
@@ -2444,6 +3041,7 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
                     oth_l.append(P)
                 else:
                     rat_l.append(R)
+                    rational_padic.append((P, R))
             rational.append(rat_l)
             other.append(oth_l)
 
@@ -2456,6 +3054,17 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
             if not any(_same_point(Q, R) for Q in self._orbit(P) for R in found):
                 raise RuntimeError("the rational point %s was not found; the precision "
                                    "is probably too low" % (P,))
+
+        if self.sieve:
+            kept = _PointSet()
+            for P in self.mordell_weil_sieve([P for lst in other for P in lst]):
+                kept.add(P)
+            other = [[P for P in lst if P in kept] for lst in other]
+            # a test of the precision: the sieve can never rule out a rational point
+            for P, R in rational_padic:
+                if self._sieve_point(P, lift=False):
+                    raise RuntimeError("the Mordell-Weil sieve rules out the rational point "
+                                       "%s; the precision is probably too low" % (R,))
         if self.omega_info:
             return ([self._finalize(lst) for lst in rational],
                     [self._finalize(lst) for lst in other])
@@ -2467,11 +3076,13 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
 
         OUTPUT: a pair ``(rational_points, other_points)``. ``rational_points``
         is a list of rational points of `X`. ``other_points`` is a list of
-        points of `X(\QQ_p)` that are zeros of some `\rho - \omega` but were
-        not recognised as rational points; their precision is in general
-        smaller than ``prec``. If ``other_points`` is empty,
+        points of `X(\QQ_p)` that are zeros of some `\rho - \omega`, that
+        were not recognised as rational points and that the Mordell--Weil sieve
+        could not rule out (with ``sieve=True``, the default). Their precision
+        is in general smaller than ``prec``. If ``other_points`` is empty,
         ``rational_points`` is the whole set `X(\QQ)`. Otherwise another
-        argument, such as the Mordell--Weil sieve, is needed for these points.
+        prime `p` may help: a rational point is never ruled out, whatever `p`
+        is.
 
         With ``omega_info=True``, both lists are split into one list for each
         element of `\Omega`.
@@ -2483,15 +3094,16 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         EXAMPLES:
 
         The same curve as in the example of
-        :meth:`EllipticChabautyBielliptic.solve`, with the same answer; four
-        `5`-adic points (up to the automorphisms) remain::
+        :meth:`EllipticChabautyBielliptic.solve`, with the same answer. The
+        sieve rules out the four other `5`-adic points (up to the
+        automorphisms)::
 
             sage: R.<x> = QQ[]
             sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=5, prec=10, up_to_auto=True)
-            sage: rational_points, other_points = C.solve()    # long time
-            sage: rational_points                               # long time
-            [(-1/2 : -9/8 : 1), (0 : -1 : 1), (1 : -1 : 0)]
-            sage: len(other_points)                             # long time
+            sage: C.solve()                                     # long time
+            ([(-1/2 : -9/8 : 1), (0 : -1 : 1), (1 : -1 : 0)], [])
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=5, prec=10, up_to_auto=True, sieve=False)
+            sage: len(C.solve()[1])                             # long time
             4
         """
         return ChabautyBielliptic.solve(self)
