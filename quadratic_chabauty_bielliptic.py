@@ -475,16 +475,18 @@ class QuadraticChabautyBielliptic:
             bad_primes_new.append(q)
             ks = E.kodaira_symbol(q)
             if E.has_additive_reduction(q):
+                # QQ(1)/2 and not 1/2: a .py file is not preparsed, so 1/2
+                # would be the float 0.5, which cannot multiply a p-adic number
                 if ks == KodairaSymbol(3):  # III
-                    W.append([-1/2 * (K(q)).log()])
+                    W.append([-QQ(1)/2 * K(q).log()])
                 elif ks == KodairaSymbol(4):  # IV
-                    W.append([-2/3 * K(q).log()])
+                    W.append([-QQ(2)/3 * K(q).log()])
                 elif ks == KodairaSymbol(-1):  # I0*
                     W.append([-K(q).log()])
                 elif ks == KodairaSymbol(-4):  # IV*
-                    W.append([-(4/3) * K(q).log()])
+                    W.append([-QQ(4)/3 * K(q).log()])
                 elif ks == KodairaSymbol(-3):  # III*
-                    W.append([-(3/2) * K(q).log()])
+                    W.append([-QQ(3)/2 * K(q).log()])
                 else:  # Im*
                     if E.tamagawa_number(q) == 2:
                         W.append([-K(q).log()])
