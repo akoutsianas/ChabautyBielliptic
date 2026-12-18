@@ -47,4 +47,4 @@ Tests: `sage -t --long chabauty_bielliptic.py`.
 
 ## quadratic_chabauty_bielliptic.py
 
-We have written a Sage class that implements Quadratic Chabauty for genus 2 bielliptic curves. Our method is based on the work and implementation of F. Bianchi, J. Balakrishnan and K. Finnerty. This class does not include the Mordell–Weil sieve; the sieve is in `chabauty_bielliptic.py`.
+We have written a Sage class that implements Quadratic Chabauty for genus 2 bielliptic curves. Our method is based on the work and implementation of F. Bianchi, J. Balakrishnan and K. Finnerty. This class does not include the Mordell–Weil sieve; the sieve is in `chabauty_bielliptic.py`. It has the same workarounds as `chabauty_bielliptic.py` for two problems of Sage 10.10 in the p-adic computations: the `OverflowError` of the p-adic heights at some precisions, and the stale rings in the cache of the Monsky–Washnitzer computations (see the notes above). With `potential_good_primes=True` it still calls `magma_free`, which needs the internet.

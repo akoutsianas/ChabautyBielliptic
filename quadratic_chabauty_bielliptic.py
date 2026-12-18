@@ -14,8 +14,8 @@ The main entry point is the class `QuadraticChabautyBielliptic`. A typical use i
     sage: rat_points, other_points = QC.solve()
 
 This file is plain Python: it imports what it needs from ``sage.all`` and
-writes powers as ``**``. Only the examples above use the syntax of the Sage
-prompt. In Sage, use ``load("quadratic_chabauty_bielliptic.py")`` or
+writes powers as ``**``. Only the examples in the docstrings use the syntax of
+the Sage prompt. In Sage, use ``load("quadratic_chabauty_bielliptic.py")`` or
 ``from quadratic_chabauty_bielliptic import QuadraticChabautyBielliptic``.
 A ``.py`` file is never preparsed, not even by ``load``. So in a plain Python
 script, give ``p`` as a Sage integer, for example ``ZZ(7)``: with the Python
@@ -37,6 +37,128 @@ from sage.all import (QQ, ZZ, EllipticCurve, Qp, GF, RR, O,
                       Integer, KodairaSymbol, genus2reduction, magma_free,
                       Integers, exists, LaurentSeriesRing,
                       HyperellipticCurve, NumberField, gp, sage_eval, Set)
+
+
+# ----------------------------------------------------------------------
+# Two bugs of Sage 10.10 in the p-adic computations
+# ----------------------------------------------------------------------
+#
+# Quadratic Chabauty uses Sage's p-adic heights, sigma functions and Coleman
+# integrals. They fail in two situations, so they are called through the two
+# functions below; they are the same as in chabauty_bielliptic.py.
+
+def _forget_monsky_washnitzer_rings():
+    r"""
+    Remove the rings of the Monsky--Washnitzer computations from the cache of
+    Sage, and return the number of rings removed.
+
+    Sage 10.10 keeps these rings in the cache of ``UniqueRepresentation``, with
+    the cubic `Q` as key. If `Q` has the same integer coefficients modulo `p^N`
+    and modulo `p^M`, as it has for `y^2 = x^3 + 6048 x + 578880`, then a
+    computation with another precision gets the ring of an earlier one and
+    stops with ``TypeError: unsupported operand parent(s) for *: 'Ring of
+    integers modulo ...' and 'SpecialCubicQuotientRing ...'``. Whether this
+    happens depends on whether Python has already deleted the first ring. So
+    running :meth:`QuadraticChabautyBielliptic.solve` again with a larger
+    precision, as the error messages suggest, could fail.
+
+    EXAMPLES:
+
+    A ring is unique while it is alive, and the function removes it from the
+    cache::
+
+        sage: from sage.schemes.hyperelliptic_curves.monsky_washnitzer import SpecialCubicQuotientRing
+        sage: B.<t> = PolynomialRing(Integers(11^6))
+        sage: S = SpecialCubicQuotientRing(t^3 + 3*t + 5)
+        sage: SpecialCubicQuotientRing(t^3 + 3*t + 5) is S
+        True
+        sage: _forget_monsky_washnitzer_rings() >= 1
+        True
+        sage: SpecialCubicQuotientRing(t^3 + 3*t + 5) is S
+        False
+
+    The cubic of `E_2` is `y^2 = x^3 + 6048 x + 578880` for the next curve.
+    Both objects exist at the same time, so that the ring of the first one
+    could still be in the cache; without this function, the second computation
+    may fail::
+
+        sage: R.<x> = QQ[]
+        sage: H = HyperellipticCurve(x^6 + 6*x^4 - 18*x^2 + 81)
+        sage: C20 = QuadraticChabautyBielliptic(H, 11, potential_good_primes=False, prec=20)
+        sage: C20._elliptic_curves_models_isomorphisms_heights()
+        sage: C17 = QuadraticChabautyBielliptic(H, 11, potential_good_primes=False, prec=17)
+        sage: C17._elliptic_curves_models_isomorphisms_heights()
+        sage: (C20.hP2 - C17.hP2).valuation() >= 15
+        True
+    """
+    try:
+        from sage.schemes.hyperelliptic_curves import monsky_washnitzer as mw
+        classes = (mw.SpecialCubicQuotientRing, mw.SpecialHyperellipticQuotientRing,
+                   mw.MonskyWashnitzerDifferentialRing)
+        cache = mw.SpecialCubicQuotientRing.__classcall__.cache
+    except (ImportError, AttributeError):
+        # the internals of Sage have changed; there is nothing to remove
+        return 0
+    # the keys are ((class, arguments...), keywords)
+    keys = [key for key in list(cache)
+            if isinstance(key, tuple) and key and isinstance(key[0], tuple)
+            and key[0] and key[0][0] in classes]
+    removed = 0
+    for key in keys:
+        try:
+            del cache[key]
+            removed += 1
+        except KeyError:
+            # the ring has been deleted by Python in the meantime
+            pass
+    return removed
+
+
+def _retry_with_more_precision(function, prec, tries=6):
+    r"""
+    Return ``function(n)`` for the smallest integer `n \ge` ``prec`` for which
+    Sage does not raise an ``OverflowError``.
+
+    In Sage 10.10, ``padic_height``, ``padic_E2`` and ``padic_sigma`` stop with
+    ``OverflowError: Python int too large to convert to C long`` for some
+    precisions: those for which an internal modulus `p^N` is between `2^{63}`
+    and `2^{64}`. This happens for `p = 19` with ``prec = 16``, for `p = 23`
+    with ``prec`` `= 15, 16` and for `p = 29` with ``prec = 15``, but never for
+    `p = 5, 7, 11, 13`. A larger precision is not a problem, since the result
+    is correct modulo a higher power of `p`.
+
+    EXAMPLES::
+
+        sage: def f(n):
+        ....:     if n < 17:
+        ....:         raise OverflowError("Python int too large to convert to C long")
+        ....:     return n
+        sage: _retry_with_more_precision(f, 15)
+        17
+        sage: _retry_with_more_precision(f, 20)
+        20
+        sage: _retry_with_more_precision(f, 5)
+        Traceback (most recent call last):
+        ...
+        OverflowError: Sage cannot do this p-adic computation with precision 5, ..., 10
+
+    For `p = 23`, Sage 10.10 cannot compute the height with the precision `15`,
+    but the precision is raised::
+
+        sage: R.<x> = QQ[]
+        sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), 23, potential_good_primes=False, prec=15)
+        sage: C._elliptic_curves_models_isomorphisms_heights()
+        sage: C.hP1.precision_absolute() >= 15
+        True
+    """
+    prec = ZZ(prec)
+    for n in range(int(prec), int(prec) + tries):
+        try:
+            return function(ZZ(n))
+        except OverflowError:
+            pass
+    raise OverflowError("Sage cannot do this p-adic computation with precision %s, ..., %s"
+                        % (prec, prec + tries - 1))
 
 
 class QuadraticChabautyBielliptic:
@@ -649,8 +771,11 @@ class QuadraticChabautyBielliptic:
         P2m = self.E2m.gens()[0]
         psi1 = self.E1m.isomorphism_to(self.E1)
         psi2 = self.E2m.isomorphism_to(self.E2)
-        self.hP1 = self.E1m.padic_height(self.p, self.prec)(P1m)
-        self.hP2 = self.E2m.padic_height(self.p, self.prec)(P2m)
+        _forget_monsky_washnitzer_rings()
+        self.hP1 = _retry_with_more_precision(
+            lambda n: self.E1m.padic_height(self.p, n)(P1m), self.prec)
+        self.hP2 = _retry_with_more_precision(
+            lambda n: self.E2m.padic_height(self.p, n)(P2m), self.prec)
         self.P1 = psi1(P1m)
         self.P2 = psi2(P2m)
 
@@ -688,19 +813,30 @@ class QuadraticChabautyBielliptic:
         # computed by self._elliptic_curves_models_isomorphisms() (Step 1a),
         # which must be called before this method.
 
-        # p-adic E2, sigma and the constants c1, c2
-        padic_eisenstein_1 = self.E1.padic_E2(self.p, self.prec + self.p.valuation(3), check_hypotheses=False)
-        padic_eisenstein_2 = self.E2.padic_E2(self.p, self.prec + self.p.valuation(3), check_hypotheses=False)
+        # p-adic E2, sigma and the constants c1, c2 (the calls to Sage go through
+        # _retry_with_more_precision, see the beginning of this file)
+        _forget_monsky_washnitzer_rings()
+        prec_E2 = self.prec + self.p.valuation(3)
+        padic_eisenstein_1 = _retry_with_more_precision(
+            lambda n: self.E1.padic_E2(self.p, n, check_hypotheses=False), prec_E2)
+        padic_eisenstein_2 = _retry_with_more_precision(
+            lambda n: self.E2.padic_E2(self.p, n, check_hypotheses=False), prec_E2)
         try:
-            sigma1 = self.E1.padic_sigma(self.p, self.prec, E2=padic_eisenstein_1).truncate()
+            sigma1 = _retry_with_more_precision(
+                lambda n: self.E1.padic_sigma(self.p, n, E2=padic_eisenstein_1).truncate(), self.prec)
         except ValueError:
-            padic_eisenstein_1 = self.E1.padic_E2(self.p, self.prec + self.p.valuation(3) + 5, check_hypotheses=False)
-            sigma1 = self.E1.padic_sigma(self.p, self.prec, E2=padic_eisenstein_1).truncate()
+            padic_eisenstein_1 = _retry_with_more_precision(
+                lambda n: self.E1.padic_E2(self.p, n, check_hypotheses=False), prec_E2 + 5)
+            sigma1 = _retry_with_more_precision(
+                lambda n: self.E1.padic_sigma(self.p, n, E2=padic_eisenstein_1).truncate(), self.prec)
         try:
-            sigma2 = self.E2.padic_sigma(self.p, self.prec, E2=padic_eisenstein_2).truncate()
+            sigma2 = _retry_with_more_precision(
+                lambda n: self.E2.padic_sigma(self.p, n, E2=padic_eisenstein_2).truncate(), self.prec)
         except ValueError:
-            padic_eisenstein_2 = self.E2.padic_E2(self.p, self.prec + self.p.valuation(3) + 5, check_hypotheses=False)
-            sigma2 = self.E2.padic_sigma(self.p, self.prec, E2=padic_eisenstein_2).truncate()
+            padic_eisenstein_2 = _retry_with_more_precision(
+                lambda n: self.E2.padic_E2(self.p, n, check_hypotheses=False), prec_E2 + 5)
+            sigma2 = _retry_with_more_precision(
+                lambda n: self.E2.padic_sigma(self.p, n, E2=padic_eisenstein_2).truncate(), self.prec)
         self.sigma1 = sigma1
         self.sigma2 = sigma2
         self.c1 = (self.E1.a1()**2 + 4 * self.E1.a2() - padic_eisenstein_1) / 12
@@ -792,6 +928,8 @@ class QuadraticChabautyBielliptic:
         in the disc (or the point at infinity), ``xx``, ``yy`` are the local
         coordinates on `H` at ``Q``, and ``t`` is the disc parameter.
         """
+        # the Coleman integrals below use the rings that are removed here
+        _forget_monsky_washnitzer_rings()
         if P[2] != 0:
             Q = self.Q_lift(P)
             f1 = self.X_to_E1map(Q, self.E1Qp)
