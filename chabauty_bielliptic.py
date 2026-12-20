@@ -23,8 +23,11 @@ Two methods are available. Choose one with the argument ``method`` of
   :class:`EllipticChabautyBielliptic` object (Flynn and Wetherell [FW1999]_).
   Every rational point of `X` gives a point with rational first coordinate on
   an auxiliary elliptic curve `W` over a number field `K`. When `W(K)` has
-  rank smaller than `[K:\QQ]`, these points are found with `p`-adic power
-  series and Strassmann's theorem.
+  rank `r` smaller than `[K:\QQ]`, these points are found with `p`-adic power
+  series: with Strassmann's theorem when `r = 1`, and otherwise (or when
+  Strassmann's theorem is not enough) with Lemma 4.1 of Bruin [Bru2003]_ at
+  several primes and the Mordell--Weil sieve of Mourão [Mou2014]_, Theorem
+  4.1. So `W(K)` may have rank `2` over a cubic field `K`.
 
 - ``method="quadratic_chabauty"`` gives a
   :class:`QuadraticChabautyBielliptic` object (Bianchi and Padurariu
@@ -95,6 +98,12 @@ REFERENCES:
    non-existence of rational points on curves*, LMS J. Comput. Math. 13
    (2010), 272--306.
 
+.. [Bru2003] N. Bruin, *Chabauty methods using elliptic curves*, J. Reine
+   Angew. Math. 562 (2003), 27--49.
+
+.. [Mou2014] M. Mourão, *Extending elliptic curve Chabauty to higher genus
+   curves*, Manuscripta Math. 143 (2014), 355--377.
+
 The quadratic Chabauty part follows the code of F. Bianchi,
 https://github.com/bianchifrancesca/QC_bielliptic .
 """
@@ -109,7 +118,7 @@ from sage.all import (QQ, ZZ, RR, GF, Qp, Qq, O, Infinity, Integer,
                       EllipticCurve, HyperellipticCurve, KodairaSymbol,
                       LaurentSeriesRing, NumberField, PolynomialRing,
                       PowerSeriesRing, algdep, ceil, floor, genus2reduction,
-                      log, pari, prime_range)
+                      lcm, log, matrix, pari, prime_range, prod, vector)
 from sage.rings.padics.padic_generic import pAdicGeneric
 
 
@@ -400,6 +409,214 @@ def _reduce_point_mod(R, v):
         return None
     return (int(x.numerator() * x.denominator().inverse_mod(v) % v),
             int(y.numerator() * y.denominator().inverse_mod(v) % v))
+
+
+# ----------------------------------------------------------------------
+# Lattices in Z^r (for the Mordell-Weil sieve of elliptic curve Chabauty)
+# ----------------------------------------------------------------------
+#
+# A lattice of rank r in Z^r is stored by the rows of its Hermite normal
+# form: r tuples of Python integers, upper triangular with positive diagonal.
+# A residue modulo the lattice is stored by its representative in the box
+# 0 <= w_i < H_ii.
+
+def _hnf(rows, r):
+    r"""
+    Return the Hermite normal form of the lattice spanned by ``rows`` in
+    `\ZZ^r`, as a list of `r` tuples. The lattice must have rank `r`.
+
+    EXAMPLES::
+
+        sage: _hnf([(4, 2), (0, 6), (8, 10)], 2)
+        [(4, 2), (0, 6)]
+        sage: _hnf([(2, 1), (1, 1)], 2)
+        [(1, 0), (0, 1)]
+    """
+    H = matrix(ZZ, len(rows), r, rows).hermite_form(include_zero_rows=False)
+    if H.nrows() != r:
+        raise ValueError("the lattice does not have rank %s" % r)
+    return [tuple(int(c) for c in row) for row in H.rows()]
+
+
+def _reduce_mod(v, H):
+    r"""
+    Return the representative of the vector ``v`` modulo the lattice with
+    Hermite normal form ``H``: the vector `w \equiv v` with `0 \le w_i <
+    H_{ii}`.
+
+    EXAMPLES::
+
+        sage: _reduce_mod((7, -1), [(4, 2), (0, 6)])
+        (3, 3)
+    """
+    w = list(v)
+    for i, row in enumerate(H):
+        q = w[i] // row[i]
+        if q:
+            w = [a - q * b for a, b in zip(w, row)]
+    return tuple(w)
+
+
+def _decompose(v, H):
+    r"""
+    Return ``(k, n)`` with `v = k + \sum_j n_j H_j`, where `H_j` are the rows
+    of the Hermite normal form ``H`` and `k` is the representative of `v`
+    given by :func:`_reduce_mod`.
+
+    EXAMPLES::
+
+        sage: _decompose((7, -1), [(4, 2), (0, 6)])
+        ((3, 3), (1, -1))
+    """
+    w = list(v)
+    n = []
+    for i, row in enumerate(H):
+        q = w[i] // row[i]
+        n.append(q)
+        if q:
+            w = [a - q * b for a, b in zip(w, row)]
+    return tuple(w), tuple(n)
+
+
+class _LatticeCongruence:
+    r"""
+    The congruence `M l \equiv t \pmod{\Omega}` for `l` in a lattice `L
+    \subseteq \ZZ^r`.
+
+    Here `M` is an `s \times r` integer matrix and `\Omega \subseteq \ZZ^s` is
+    a lattice of rank `s`. For each `t` the solutions are empty or a coset of
+    the lattice ``kernel`` `= \{l \in L : M l \in \Omega\}`, which has index
+    ``index`` in `L`.
+
+    INPUT:
+
+    - ``L`` -- the Hermite normal form of `L` (see :func:`_hnf`)
+    - ``M`` -- list of `s` rows of length `r`
+    - ``Omega`` -- list of rows that span `\Omega`
+
+    EXAMPLES:
+
+    The vectors `l \in 2\ZZ^2` with `l_1 + 3 l_2 \equiv 4 \pmod 5`::
+
+        sage: S = _LatticeCongruence([(2, 0), (0, 2)], [(1, 3)], [(5,)])
+        sage: l = S.solve((4,))
+        sage: (l[0] + 3*l[1] - 4) % 5, l[0] % 2, l[1] % 2
+        (0, 0, 0)
+        sage: S.kernel, S.index
+        ([(2, 6), (0, 10)], 5)
+
+    There is no `l \in 5\ZZ` with `l \equiv 1 \pmod{10}`::
+
+        sage: _LatticeCongruence([(5,)], [(1,)], [(10,)]).solve((1,)) is None
+        True
+    """
+    def __init__(self, L, M, Omega):
+        r, s = len(L), len(M)
+        images = [[sum(row[k] * b[k] for k in range(r)) for row in M] for b in L]
+        R = matrix(ZZ, images + [list(w) for w in Omega])
+        H, U = R.hermite_form(transformation=True)
+        self._r, self._s = r, s
+        self._H = [[int(H[i, j]) for j in range(s)] for i in range(s)]
+        self._sol = [[int(sum(U[i, j] * L[j][k] for j in range(r))) for k in range(r)]
+                     for i in range(s)]
+        ker = [[sum(U[i, j] * L[j][k] for j in range(r)) for k in range(r)]
+               for i in range(s, R.nrows())]
+        self.kernel = _hnf(ker, r)
+        self.index = prod(row[i] for i, row in enumerate(self.kernel)) \
+            // prod(row[i] for i, row in enumerate(L))
+        # the index of M L + Omega in Z^s
+        self.cokernel_order = prod(self._H[i][i] for i in range(s))
+
+    def solve(self, t):
+        r"""
+        Return a vector `l \in L` with `M l \equiv t \pmod{\Omega}`, or
+        ``None`` if there is none.
+        """
+        H, xi = self._H, []
+        for j in range(self._s):
+            q, rem = divmod(t[j] - sum(xi[i] * H[i][j] for i in range(j)), H[j][j])
+            if rem:
+                return None
+            xi.append(q)
+        return tuple(sum(xi[i] * self._sol[i][k] for i in range(self._s))
+                     for k in range(self._r))
+
+
+class _TorsionGroup:
+    r"""
+    The torsion subgroup of an elliptic curve over a number field, with its
+    points stored by their index in the list ``points``.
+
+    EXAMPLES::
+
+        sage: E = EllipticCurve([0, 0, 0, -1, 0])
+        sage: T = _TorsionGroup(E.torsion_points())
+        sage: len(T.points), T.exponent, T.points[T.zero]
+        (4, 2, (0 : 1 : 0))
+        sage: all(T.add[i][i] == T.zero for i in range(4))
+        True
+    """
+    def __init__(self, points):
+        self.points = list(points)
+        self.index = {tuple(T): i for i, T in enumerate(self.points)}
+        self.zero = self.index[tuple(self.points[0].curve()(0))]
+        self.add = [[self.index[tuple(S + T)] for T in self.points] for S in self.points]
+        self.neg = [self.index[tuple(-T)] for T in self.points]
+        self.exponent = int(lcm([T.order() for T in self.points]))
+
+    def mul(self, n, t):
+        r"""
+        Return the index of `n T`, where `T` has index ``t``.
+        """
+        res = self.zero
+        for _ in range(int(n) % self.exponent):
+            res = self.add[res][t]
+        return res
+
+    def combination(self, n, ts):
+        r"""
+        Return the index of `\sum_j n_j T_j`, where `T_j` has index ``ts[j]``.
+        """
+        res = self.zero
+        for nj, t in zip(n, ts):
+            res = self.add[res][self.mul(nj, t)]
+        return res
+
+
+def _parallel_map(function, inputs, ncpu=1):
+    r"""
+    Return ``[function(x) for x in inputs]``, computed by at most ``ncpu``
+    processes.
+
+    With ``ncpu > 1`` the work is shared by forked processes (Sage's
+    ``p_iter_fork``), so ``function`` may be a closure, but its values must
+    be picklable. Each process handles a few inputs, to keep the cost of
+    forking small.
+
+    EXAMPLES::
+
+        sage: _parallel_map(lambda x: x^2, range(10), ncpu=2)
+        [0, 1, 4, 9, 16, 25, 36, 49, 64, 81]
+    """
+    inputs = list(inputs)
+    if ncpu <= 1 or len(inputs) <= 1:
+        return [function(x) for x in inputs]
+    from sage.parallel.use_fork import p_iter_fork
+    nchunks = min(len(inputs), 4 * int(ncpu))
+    chunks = [list(range(i, len(inputs), nchunks)) for i in range(nchunks)]
+    results = [None] * len(inputs)
+    done = [False] * len(inputs)
+    for (args, _), values in p_iter_fork(min(int(ncpu), nchunks))(
+            lambda c: [function(inputs[i]) for i in chunks[c]],
+            [((c,), {}) for c in range(nchunks)]):
+        if not isinstance(values, list):
+            raise RuntimeError("a parallel process failed: %s" % (values,))
+        for i, value in zip(chunks[args[0]], values):
+            results[i] = value
+            done[i] = True
+    if not all(done):
+        raise RuntimeError("a parallel process returned no result")
+    return results
 
 
 # ----------------------------------------------------------------------
@@ -1009,7 +1226,17 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
       [FW1999]_, Section 2: the points `S + nQ` of each coset are given by power
       series in `n`, and Strassmann's theorem bounds the number of `n` with
       `u(S + nQ) \in \QQ`. The bound is compared with the solutions found by a
-      search.
+      search;
+    - if it has rank `r < [K:\QQ]` (so also rank `2` over a cubic field), or
+      if Strassmann's theorem is not enough, with Lemma 4.1 of [Bru2003]_ and
+      a Mordell--Weil sieve. At a prime `p` that satisfies (2.13) of
+      [FW1999]_, the points of a coset are `S + \sum_j n_j Q_j` with `n \in
+      \ZZ^r`. Lemma 4.1 proves that a known solution is the only one in its
+      coset, or that a coset has at most one `p`-adic solution `n^*`. The
+      solutions `n^*` that are not known points are then ruled out with the
+      sieve of [Mou2014]_, Theorem 4.1, which combines the `p`-adic
+      information of several primes with the reduction of `W(K)` modulo
+      auxiliary primes (see :meth:`_bruin_chabauty`).
 
     With ``use_both_quotients``, the classes that cannot come from a rational
     point are removed first, using the other quotient ([FW1999]_, (1.17)).
@@ -1021,11 +1248,14 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
     - ``quotient`` -- ``"E1"`` (default) or ``"E2"``: the elliptic curve whose
       classes are used
     - ``primes`` -- list of primes for the `p`-adic step, or ``None`` (default)
-      to choose them automatically (at most five per curve)
+      to choose them automatically (Strassmann's theorem tries at most five
+      primes; Lemma 4.1 collects at most three good primes among at most ten)
     - ``prec`` -- integer (default: ``12``); the `p`-adic precision of the
       power series
     - ``search_bound`` -- integer (default: ``20``); the points `T + kP` with
-      `|k| \le` ``search_bound`` are searched for solutions
+      `|k| \le` ``search_bound`` are searched for solutions. In rank `r \ge 2`
+      the points `T + \sum_i k_i P_i` with `|k_i| \le` ``search_bound/2`` are
+      searched
     - ``generators`` -- dictionary or ``None`` (default); generators of
       `W(K)` modulo torsion for auxiliary curves where Sage cannot find them.
       The keys are the pairs ``(class index, factor index)`` shown by
@@ -1033,6 +1263,10 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
       They are trusted to generate a subgroup of finite index; the code
       saturates them.
     - ``use_both_quotients`` -- boolean (default: ``True``)
+    - ``ncpu`` -- integer (default: ``1``); the number of processes for the
+      work on each coset (its power series and Lemma 4.1, and its sieve) and
+      for the discrete logarithms of the sieve. The setup of each prime runs
+      in one process, so the gain is small when there are few cosets
     - ``up_to_auto``, ``verbose`` -- see :class:`ChabautyBielliptic`
 
     EXAMPLES:
@@ -1069,13 +1303,21 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
          (1 : 8 : 1)]
         sage: len(unresolved)                                              # long time
         1
+
+    Here one auxiliary curve has rank `2` over a cubic field. Lemma 4.1 of
+    [Bru2003]_ and the Mordell--Weil sieve handle it; ``ncpu`` shares the
+    work between two processes::
+
+        sage: H = HyperellipticCurve(x^6 - 4*x^4 - 4*x^2 + 4)
+        sage: EllipticChabautyBielliptic(H, ncpu=2).solve()   # long time
+        ([(0 : -2 : 1), (0 : 2 : 1), (1 : -1 : 0), (1 : 1 : 0)], [])
     """
 
     _name = "Elliptic curve Chabauty (Flynn-Wetherell)"
 
     def __init__(self, H, quotient="E1", primes=None, prec=12, search_bound=20,
-                 generators=None, use_both_quotients=True, up_to_auto=False,
-                 verbose=False, method=None):
+                 generators=None, use_both_quotients=True, ncpu=1,
+                 up_to_auto=False, verbose=False, method=None):
         ChabautyBielliptic.__init__(self, H, method=method, up_to_auto=up_to_auto,
                                     verbose=verbose)
         if quotient not in ("E1", "E2"):
@@ -1093,6 +1335,7 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
         self.search_bound = ZZ(search_bound)
         self.generators = dict(generators) if generators else {}
         self.use_both_quotients = bool(use_both_quotients)
+        self.ncpu = max(1, int(ncpu))
 
     # ------------------------------------------------------------------
     # Step 1: the cubic, its factors and the classes of E(Q)/2E(Q)
@@ -1350,6 +1593,71 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
                     sols.append((t, j, QQ(u)))
         return sols
 
+    def _local_model(self, W, g3, F, p):
+        r"""
+        Return the data of the auxiliary curve ``W`` at the prime ``p``, or
+        ``None`` if ``p`` does not satisfy the conditions (2.13) of [FW1999]_.
+
+        The conditions are: `p` is inert in `K = \QQ(\beta)`, so that `K_p =
+        \QQ_{p^d}` with ring of integers `\ZZ_p[\beta]`, and the model `W':
+        Y^2 = X^3 + a_2' X^2 + a_4' X` with `X = p^{2k} X'`, `Y = p^{3k} Y'`
+        has good reduction at `p` for a suitable integer `k`.
+
+        OUTPUT: a dictionary with the keys ``"K"``, ``"h"`` (the minimal
+        polynomial of `\beta`), ``"d"`` (its degree), ``"p"``, ``"v"`` (the
+        valuation at `p`), ``"Ws"`` (the model `W'`), ``"scale"`` (the map
+        `W(K) \to W'(K)`), ``"c0"`` (the unit part of `u/X'`), ``"Fres"`` (the
+        residue field `\GF{p^d}`), ``"Wt"`` (the reduction of `W'`) and
+        ``"red"`` (the reduction map `W(K) \to \tilde W(\GF{p^d})`).
+
+        EXAMPLES::
+
+            sage: R.<x> = QQ[]
+            sage: C = EllipticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1))
+            sage: F = C.factors()[0]
+            sage: W, g3 = C._auxiliary_curve(C.classes()[0]["representative"], F)
+            sage: C._local_model(W, g3, F, 3) is None   # u^3 + u + 1 has a root mod 3
+            True
+            sage: loc = C._local_model(W, g3, F, 5)
+            sage: loc["Wt"].base_ring().cardinality()
+            125
+        """
+        K, h, d = F["field"], F["polynomial"], F["degree"]
+        if d < 2 or not h.change_ring(GF(p)).is_irreducible():
+            return None
+        PI = K.ideal(p)
+
+        def v(c):
+            return K(c).valuation(PI)
+
+        a2, a4 = W.a2(), W.a4()
+        ks = [floor(QQ(v(a4)) / 4)]
+        if a2 != 0:
+            ks.append(floor(QQ(v(a2)) / 2))
+        k0 = min(ks)
+        pk = K(p)**k0
+        a2s, a4s = a2 / pk**2, a4 / pk**4
+        if v(16 * a4s**2 * (a2s**2 - 4 * a4s)) != 0:
+            return None
+        Ws = EllipticCurve(K, [0, a2s, 0, a4s, 0])
+
+        def scale(R):
+            return Ws(0) if R.is_zero() else Ws(R[0] / pk**2, R[1] / pk**3)
+
+        A = pk**2 / g3                      # u = A * X'
+        c0 = A / K(p)**v(A)                 # the unit part of A
+        Fres = K.residue_field(PI)
+        Wt = EllipticCurve(Fres, [Fres(c) for c in Ws.a_invariants()])
+
+        def red(R):
+            R = scale(R)
+            if R.is_zero() or v(R[0]) < 0:
+                return Wt(0)
+            return Wt(Fres(R[0]), Fres(R[1]))
+
+        return {"K": K, "h": h, "d": d, "p": ZZ(p), "v": v, "Ws": Ws,
+                "scale": scale, "c0": c0, "Fres": Fres, "Wt": Wt, "red": red}
+
     def _chabauty_at_prime(self, W, g3, F, P, torsion, p, known):
         r"""
         Try to prove with the prime ``p`` that ``known`` contains all points of
@@ -1383,39 +1691,14 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
            twice. A coset and its negative have the same number of solutions,
            so only one of them is computed.
         """
-        K, h, d = F["field"], F["polynomial"], F["degree"]
-        if d < 2 or not h.change_ring(GF(p)).is_irreducible():
-            return None
-        PI = K.ideal(p)
-
-        def v(c):
-            return K(c).valuation(PI)
-
         # 1. a model with good reduction at p
-        a2, a4 = W.a2(), W.a4()
-        ks = [floor(QQ(v(a4)) / 4)]
-        if a2 != 0:
-            ks.append(floor(QQ(v(a2)) / 2))
-        k0 = min(ks)
-        pk = K(p)**k0
-        a2s, a4s = a2 / pk**2, a4 / pk**4
-        if v(16 * a4s**2 * (a2s**2 - 4 * a4s)) != 0:
+        loc = self._local_model(W, g3, F, p)
+        if loc is None:
             return None
-        Ws = EllipticCurve(K, [0, a2s, 0, a4s, 0])
-
-        def scale(R):
-            return Ws(0) if R.is_zero() else Ws(R[0] / pk**2, R[1] / pk**3)
-
-        A = pk**2 / g3                      # u = A * X'
-        c0 = A / K(p)**v(A)                 # the unit part of A
-        Fres = K.residue_field(PI)
-        Wt = EllipticCurve(Fres, [Fres(c) for c in Ws.a_invariants()])
-
-        def red(R):
-            R = scale(R)
-            if R.is_zero() or v(R[0]) < 0:
-                return Wt(0)
-            return Wt(Fres(R[0]), Fres(R[1]))
+        K, h, d = loc["K"], loc["h"], loc["d"]
+        Ws, scale, c0 = loc["Ws"], loc["scale"], loc["c0"]
+        Fres, Wt, red = loc["Fres"], loc["Wt"], loc["red"]
+        a2s = Ws.a2()
 
         # 2. the period m and the point T0
         Pt = red(P)
@@ -1578,6 +1861,766 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
         return False, None, attempts
 
     # ------------------------------------------------------------------
+    # Step 5: any rank r < d, with Bruin's Lemma 4.1 and a Mordell-Weil sieve
+    # ------------------------------------------------------------------
+
+    def _known_points_by_coordinates(self, W, g3, gens, tor, bound):
+        r"""
+        Return the triples ``(t, a, u)`` such that `R = T_t + \sum_i a_i P_i`
+        has `u(R) = X(R)/g_3 \in \QQ \cup \{\infty\}`, for `|a_i| \le` ``bound``.
+
+        Here `P_i` are the points ``gens`` and `T_t` is the point of index
+        ``t`` of the torsion group ``tor`` (a :class:`_TorsionGroup`).
+
+        EXAMPLES:
+
+        An auxiliary curve of rank `2` over a cubic field::
+
+            sage: R.<x> = QQ[]
+            sage: C = EllipticChabautyBielliptic(HyperellipticCurve(x^6 - 4*x^4 - 4*x^2 + 4))
+            sage: F = C.factors()[0]
+            sage: W, g3 = C._auxiliary_curve(C.classes()[1]["representative"], F)
+            sage: mw = C._mordell_weil(W, (1, 0), C._known_points_on(W, g3))
+            sage: F["degree"], mw["rank"], len(mw["torsion"])
+            (3, 2, 2)
+            sage: tor = _TorsionGroup(mw["torsion"])
+            sage: known = C._known_points_by_coordinates(W, g3, mw["gens"], tor, 3)
+            sage: [(tor.points[t], a, u) for t, a, u in known]
+            [((0 : 1 : 0), (0, 0), +Infinity), ((0 : 0 : 1), (0, 0), 0)]
+        """
+        mults = []
+        for P in gens:
+            m = {0: W(0)}
+            for j in range(1, bound + 1):
+                m[j] = m[j - 1] + P
+                m[-j] = -m[j]
+            mults.append(m)
+        sols = []
+        for a in itertools.product(range(-bound, bound + 1), repeat=len(gens)):
+            R0 = W(0)
+            for ai, m in zip(a, mults):
+                R0 += m[ai]
+            for t, T in enumerate(tor.points):
+                R = T + R0
+                if R.is_zero():
+                    sols.append((t, a, Infinity))
+                elif R[0] / g3 in QQ:
+                    sols.append((t, a, QQ(R[0] / g3)))
+        return sols
+
+    def _cosets_at_prime(self, W, g3, F, gens, tor, p, known):
+        r"""
+        Analyse the cosets of the kernel of reduction modulo ``p`` in `W(K)`
+        with Lemma 4.1 of [Bru2003]_.
+
+        Here ``gens`` are `r` generators `P_1, \dots, P_r` of `W(K)` modulo
+        torsion, with `1 \le r < d = [K:\QQ]`, ``tor`` is the torsion group (a
+        :class:`_TorsionGroup`) and ``known`` is the list of known solutions
+        ``(t, a, u)`` of :meth:`_known_points_by_coordinates`.
+
+        OUTPUT: ``None`` if ``p`` does not satisfy the conditions (2.13) of
+        [FW1999]_. Otherwise a dictionary with the keys:
+
+        - ``"p"``, and ``"kappa"``: the zeros below are known modulo
+          `p^\kappa`;
+        - ``"lattice"``: the Hermite normal form of `\Lambda = \{a \in \ZZ^r :
+          \sum_i a_i \tilde P_i \in \tilde T\}`, where `\tilde T` is the
+          reduction of the torsion group;
+        - ``"tau"``: the indices of the torsion points `\tau_j` such that `Q_j =
+          \tau_j + \sum_i \Lambda_{ji} P_i` reduces to `0`. The points `Q_j`
+          are a basis of the kernel of reduction `W_1(K)`;
+        - ``"cosets"``: one record for each coset `S + W_1(K)` whose reduction
+          has `u \in \GF{p} \cup \{\infty\}`, up to sign. Here `S = T_t + \sum_i
+          k_i P_i` with `0 \le k_i < \Lambda_{ii}`, and every point of the coset
+          is `S + \sum_j n_j Q_j` with `n \in \ZZ^r`. A record has the keys
+          ``"coset"`` (the pair ``(t, k)``), ``"known"`` (the list of `n` of the
+          known solutions), ``"status"``, ``"zero"`` and ``"reason"``;
+        - ``"success"``: ``True`` if no coset has the status ``"failed"``.
+
+        The status of a coset is:
+
+        - ``"known"``: it contains no solution except the known one;
+        - ``"empty"``: it contains no solution;
+        - ``"unknown"``: it contains no known solution, and exactly one
+          `n^* \in \ZZ_p^r` (or none) satisfies `u(S + \sum_j n^*_j Q_j) \in
+          \QQ_p`; ``"zero"`` is `n^*` modulo `p^\kappa`. The Mordell-Weil sieve
+          has to show that no `n \in \ZZ^r` is congruent to `n^*`;
+        - ``"failed"``: none of the above could be proved.
+
+        ALGORITHM:
+
+        Let `\lambda_j = \log(Q_j) \in p\ZZ_{p^d}` (formal logarithm) and
+        `\Phi_S(t) = u(S + \exp(t))`, a power series with coefficients in
+        `\ZZ_{p^d}` after scaling (for `S = 0` we use `1/u`). Then `u(S +
+        \sum_j n_j Q_j) = \Phi_S(\sum_j \lambda_j n_j)`. Write `\theta^{(i)}(n)`
+        for the coefficient of `\beta^i` of this series. If `u(\tilde S) \in
+        \GF{p}`, then `f_i = \theta^{(i)}/p` (`1 \le i < d`) satisfies `f \equiv
+        b + A n \pmod p`, with `A_{ij}` the coefficient of `\beta^i` in
+        `\Phi_S'(0)\lambda_j/p`, because the terms of degree `k \ge 2` have
+        valuation at least `k - (k-1)/(p-1) \ge 2`. If `A` has rank `r` modulo
+        `p`, the coset has at most one zero (Lemma 4.1, first case).
+
+        If `2S = 0`, the series is even. If moreover `u(S) \in \QQ \cup
+        \{\infty\}`, then `\theta^{(i)}/p^2 \equiv (\tilde \Phi_S''(0)/2) L(n)^2`
+        with `L(n) = \sum_j (\lambda_j/p) n_j`, and the coset contains only `S`
+        if `(\tilde\Phi_S''(0)/2) L(n)^2 \notin \GF{p}` for all `n \in
+        \mathbb{P}^{r-1}(\GF{p})` (Lemma 4.1, second case). If `u(S) \notin
+        \QQ`, the same expansion shows in many cases that there is no zero.
+
+        If `2S \ne 0` but `2\tilde S = 0`, then `-1` maps the coset to itself,
+        so a unique zero `R` satisfies `R = -R`. Then `R` is a `2`-torsion
+        point; it is not in `W(K)`, because the torsion points with `u \in \QQ`
+        are known. So such a coset with a unique zero and without known
+        solutions is empty.
+
+        For the other cosets without known solutions, `n^*` is computed by
+        Newton's method. If `r < d - 1`, the remaining equations decide
+        whether `n^*` is a zero.
+
+        EXAMPLES:
+
+        An auxiliary curve of rank `2` over a cubic field. At `p = 5` the two
+        known solutions (`u = \infty` and `u = 0`) are alone in their cosets,
+        and two cosets have one unknown `5`-adic zero::
+
+            sage: R.<x> = QQ[]
+            sage: C = EllipticChabautyBielliptic(HyperellipticCurve(x^6 - 4*x^4 - 4*x^2 + 4))
+            sage: F = C.factors()[0]
+            sage: W, g3 = C._auxiliary_curve(C.classes()[1]["representative"], F)
+            sage: mw = C._mordell_weil(W, (1, 0), C._known_points_on(W, g3))
+            sage: F["degree"], mw["rank"], len(mw["torsion"])
+            (3, 2, 2)
+            sage: tor = _TorsionGroup(mw["torsion"])
+            sage: known = C._known_points_by_coordinates(W, g3, mw["gens"], tor, 3)
+            sage: res = C._cosets_at_prime(W, g3, F, mw["gens"], tor, 5, known)
+            sage: sorted((rec["status"], rec["reason"]) for rec in res["cosets"])
+            [('known', 'Lemma 4.1 (ii)'),
+             ('known', 'Lemma 4.1 (ii)'),
+             ('unknown', 'Lemma 4.1 (i): one zero, no known solution'),
+             ('unknown', 'Lemma 4.1 (i): one zero, no known solution')]
+            sage: res["success"], res["kappa"]
+            (True, 11)
+        """
+        loc = self._local_model(W, g3, F, p)
+        if loc is None:
+            return None
+        K, h, d = loc["K"], loc["h"], loc["d"]
+        Ws, scale, c0 = loc["Ws"], loc["scale"], loc["c0"]
+        Fres, Wt, red = loc["Fres"], loc["Wt"], loc["red"]
+        r, nt = len(gens), len(tor.points)
+        Fp = GF(p)
+
+        # 1. the reduction of W(K): discrete logarithms and the lattice Lambda
+        Pt = [red(P) for P in gens]
+        Tt = [red(T) for T in tor.points]
+        tor_t = {tuple(T): t for t, T in enumerate(Tt)}
+        A = Wt.abelian_group()
+        inv = [int(e) for e in A.generator_orders()]   # the orders of A.gens()
+
+        def dl(R):
+            return tuple(int(c) % e for c, e in zip(A.discrete_log(R), inv))
+
+        dT = [dl(R) for R in Tt]
+        dP = [dl(R) for R in Pt]
+        Mred = [[v[i] for v in dP] for i in range(len(inv))]
+        diag = [[e if i == j else 0 for j, _ in enumerate(inv)] for i, e in enumerate(inv)]
+        Zr = [tuple(int(i == j) for j in range(r)) for i in range(r)]
+        Lam = _LatticeCongruence(Zr, Mred, diag + [list(v) for v in dT]).kernel
+
+        def comb(k, pts, zero):
+            R = zero
+            for ki, Pi in zip(k, pts):
+                if ki:
+                    R += ki * Pi
+            return R
+
+        tau = [tor_t[tuple(-comb(b, Pt, Wt(0)))] for b in Lam]
+
+        def decompose(t, a):
+            k, n = _decompose(a, Lam)
+            return tor.add[t][tor.neg[tor.combination(n, tau)]], k, n
+
+        def partner(S):
+            t, k = decompose(tor.neg[S[0]], tuple(-c for c in S[1]))[:2]
+            return (t, k)
+
+        # 2. the cosets whose reduction has u in GF(p) or is 0
+        c0t = Fres(c0)
+        reductions = [Wt(0)]
+        for x in range(p):
+            reductions += Wt.lift_x(Fres(x) / c0t, all=True)
+        solver = _LatticeCongruence(Zr, Mred, diag)
+        relevant = set()
+        for g in reductions:
+            dg = dl(g)
+            for t in range(nt):
+                k = solver.solve(tuple(a - b for a, b in zip(dg, dT[t])))
+                if k is not None:
+                    relevant.add(decompose(t, k)[:2])
+                    break
+        known_n = {}
+        for t, a, _ in known:
+            t2, k, n = decompose(t, a)
+            if (t2, k) not in relevant:
+                raise RuntimeError("a known solution lies in a coset with "
+                                   "irrational reduction: this is a bug")
+            known_n.setdefault((t2, k), set()).add(n)
+        todo = []
+        for S in sorted(relevant):
+            if partner(S) not in todo:
+                todo.append(S)
+
+        # 3. the power series Phi_S(t) = u(S + exp(t))
+        N = self.prec
+
+        def tail(k):
+            return k - QQ(k - 1) / (p - 1)
+
+        M = 0
+        while tail(M + 1) < N:
+            M += 1
+        Nw = N + ceil(QQ(M) / (p - 1)) + 5
+        L = Qq(p**d, Nw, modulus=h, names='b')
+        iota = K.hom([L.gen()], L)
+        Kb = L.base_ring()
+        WL = EllipticCurve(L, [iota(c) for c in Ws.a_invariants()])
+
+        def toL(R):
+            R = scale(R)
+            return WL(0) if R.is_zero() else WL(iota(R[0]), iota(R[1]))
+
+        PL = [toL(P) for P in gens]
+        TL = [toL(T) for T in tor.points]
+        FG = Ws.formal_group()
+        nlog = M + 2
+        while nlog - floor(RR(log(nlog) / log(p))) < Nw:
+            nlog += 1
+        lgL = [iota(c) for c in FG.log(prec=nlog).list()]
+        lam = []
+        for j in range(r):
+            QL = TL[tau[j]] + comb(Lam[j], PL, WL(0))
+            z = -QL[0] / QL[1]
+            if z.valuation() < 1:
+                raise RuntimeError("Q does not reduce to infinity: this is a bug")
+            lam.append(sum(c * z**i for i, c in enumerate(lgL)))
+        result = {"p": ZZ(p), "lattice": Lam, "tau": tau, "kappa": N - 1,
+                  "cosets": [], "success": False}
+        if min(x.precision_absolute() for x in lam) < N + 1:
+            result["reason"] = "the p-adic logarithms have too little precision"
+            return result
+        mu = [x / p for x in lam]
+        ex = FG.log(prec=M + 2).revert()
+        tt = PowerSeriesRing(L, 't').gen()
+        ext = sum(iota(ex[j]) * tt**j for j in range(1, M + 1)).add_bigoh(M + 1)
+        Rz = PowerSeriesRing(L, 'z')
+        wL = Rz([iota(c) for c in FG.w(prec=M + 6).list()]).add_bigoh(M + 6)
+        w_over_z = wL.shift(-1)              # 1/X'
+        V = ~(wL.shift(-3))                  # z^3/w
+        a2L, c0L = iota(Ws.a2()), iota(c0)
+        bt = Fres(K.gen())
+
+        def comps(c):
+            prec = c.precision_absolute()
+            lst = c.polynomial().list()
+            return [(Kb(lst[j]) if j < len(lst) else Kb(0)).add_bigoh(prec) for j in range(d)]
+
+        def residue(c):
+            return sum(Fres(ZZ(x.residue())) * bt**i for i, x in enumerate(comps(c)))
+
+        def in_Fp(z):
+            return z**p == z
+
+        def phi(S):
+            t, k = S
+            if t == tor.zero and not any(k):
+                return (~c0L) * w_over_z(ext)
+            SL = TL[t] + comb(k, PL, WL(0))
+            x0, y0 = SL[0], SL[1]
+            U = (1 + y0 * wL) * ~(1 - x0 * w_over_z)
+            return c0L * ((U**2 - V).shift(-2) - a2L - x0)(ext)
+
+        if r == 1:
+            projective = [(1,)]
+        else:
+            projective = [(1, c) for c in range(p)] + [(0, 1)]
+
+        def newton(Phi, Amat, rows):
+            # the unique zero of the equations ``rows`` of f = theta/p
+            P0, P1 = Phi.polynomial(), Phi.derivative().polynomial()
+            Ar = Amat.matrix_from_rows(rows)
+            b = vector(Fp, [Fp((comps(Phi[0])[i + 1] / p).residue()) for i in rows])
+            n = [Kb(ZZ(c)) for c in -(Ar.inverse() * b)]
+            for _ in range(ceil(log(RR(N), 2)) + 2):
+                t0 = sum(nj * lj for nj, lj in zip(n, lam))
+                val, der = comps(P0(t0)), P1(t0)
+                Fv = [val[i + 1] / p for i in rows]
+                J = [[comps(der * lam[j])[i + 1] / p for j in range(r)] for i in rows]
+                if r == 1:
+                    delta = [Fv[0] / J[0][0]]
+                else:
+                    det = J[0][0] * J[1][1] - J[0][1] * J[1][0]
+                    delta = [(J[1][1] * Fv[0] - J[0][1] * Fv[1]) / det,
+                             (J[0][0] * Fv[1] - J[1][0] * Fv[0]) / det]
+                n = [nj - dj for nj, dj in zip(n, delta)]
+            return n, comps(P0(sum(nj * lj for nj, lj in zip(n, lam))))
+
+        def analyse(S):
+            kn = sorted(known_n.get(S, ()))
+            rec = {"coset": S, "known": kn, "zero": None, "kappa": None}
+            Phi = phi(S)
+            c = [Phi[j] for j in range(3)]
+            if any(x.valuation() < 1 for x in comps(c[0])[1:]):
+                raise RuntimeError("a relevant coset has u(S) not in GF(p): this is a bug")
+            if not any(S[1]) and tor.add[S[0]][S[0]] == tor.zero:
+                # 2S = 0: the series is even
+                q2 = residue(c[2])
+                ls = [residue(m) for m in mu]
+                if kn == [(0,) * r]:
+                    if any(in_Fp(q2 * sum(a * l for a, l in zip(v, ls))**2) for v in projective):
+                        rec.update(status="failed", reason="Lemma 4.1 (ii) does not apply")
+                    else:
+                        rec.update(status="known", reason="Lemma 4.1 (ii)")
+                    return rec
+                if kn:
+                    rec.update(status="failed", reason="2S = 0 and the known solutions "
+                               "come in pairs n, -n")
+                    return rec
+                vals = [x.valuation() for x in comps(c[0])[1:]]
+                if min(vals) == 1:
+                    rec.update(status="empty", reason="theta/p is a nonzero constant mod p")
+                    return rec
+                if min(vals) >= N:
+                    rec.update(status="failed", reason="not enough p-adic precision")
+                    return rec
+                zeta = sum(Fres(ZZ((x / p**2).residue())) * bt**i
+                           for i, x in enumerate(comps(c[0])) if i > 0)
+                if any(in_Fp(zeta + q2 * sum(a * l for a, l in zip(v, ls))**2)
+                       for v in itertools.product(range(p), repeat=r)):
+                    rec.update(status="failed", reason="theta/p^2 may vanish mod p")
+                else:
+                    rec.update(status="empty", reason="theta/p^2 has no zero mod p")
+                return rec
+            Amat = matrix(Fp, [[Fp(comps(c[1] * mu[j])[i].residue()) for j in range(r)]
+                               for i in range(1, d)])
+            if Amat.rank() < r:
+                rec.update(status="failed", reason="Lemma 4.1 (i) does not apply: "
+                           "the linear terms have rank < %s mod p" % r)
+                return rec
+            if partner(S) == S:
+                if kn:
+                    rec.update(status="failed", reason="-1 maps the coset to itself, "
+                               "so the known solutions come in pairs")
+                else:
+                    rec.update(status="empty", reason="Lemma 4.1 (i): the only possible "
+                               "zero is a 2-torsion point that is not in W(K)")
+                return rec
+            if len(kn) > 1:
+                rec.update(status="failed", reason="more than one known solution")
+                return rec
+            if kn:
+                t0 = sum(ZZ(a) * l for a, l in zip(kn[0], lam))
+                if any(x.valuation() < N - 1 for x in comps(Phi.polynomial()(t0))[1:]):
+                    raise RuntimeError("a known solution is not a zero of the power "
+                                       "series: this is a bug")
+                rec.update(status="known", reason="Lemma 4.1 (i)")
+                return rec
+            rows = Amat.pivot_rows()
+            n, val = newton(Phi, Amat, rows)
+            if any(val[i + 1].valuation() < N - 1 for i in rows):
+                rec.update(status="failed", reason="Newton's method did not converge")
+                return rec
+            if any(val[i + 1].valuation() < N - 2 for i in range(d - 1) if i not in rows):
+                rec.update(status="empty", reason="Lemma 4.1 (i), and the remaining "
+                           "equations do not vanish at the zero of the others")
+                return rec
+            kappa = min([N - 1] + [x.precision_absolute() for x in n])
+            rec.update(status="unknown", reason="Lemma 4.1 (i): one zero, no known solution",
+                       zero=tuple(int(ZZ(x.lift()) % p**kappa) for x in n), kappa=int(kappa))
+            return rec
+
+        result["cosets"] = _parallel_map(analyse, todo, self.ncpu)
+        unknown = [rec for rec in result["cosets"] if rec["status"] == "unknown"]
+        if unknown:
+            result["kappa"] = min(rec["kappa"] for rec in unknown)
+        result["success"] = all(rec["status"] != "failed" for rec in result["cosets"])
+        return result
+
+    def _padic_classes(self, res, tor, records, negatives=True):
+        r"""
+        Return the condition of the Mordell-Weil sieve given by the zeros of
+        ``records`` (cosets with the status ``"unknown"`` in the analysis
+        ``res`` of a prime `p`, see :meth:`_cosets_at_prime`).
+
+        Let `\kappa` be ``res["kappa"]`` and `W_1` the kernel of reduction. A
+        point `R = T_t + \sum_i a_i P_i` of such a coset with `u(R) \in \QQ` is
+        congruent modulo `p^\kappa W_1` to `S + \sum_j n^*_j Q_j`, where `n^*`
+        is the zero of the coset (or, with ``negatives``, to its negative).
+
+        OUTPUT: a dictionary with the keys ``"M"`` (the identity matrix),
+        ``"Omega"`` (the Hermite normal form of `\Omega = \{a \in \ZZ^r : (0, a)
+        \in p^\kappa W_1\}`), ``"allowed"`` (a dictionary that maps each
+        torsion index `t` to the list of residues modulo `\Omega` of the
+        vectors `a` allowed by this condition) and ``"size"``.
+        """
+        Lam, tau, kappa = res["lattice"], res["tau"], res["kappa"]
+        r, nt = len(Lam), len(tor.points)
+        mu = int(res["p"])**kappa
+
+        def times_lattice(y, scale=1):
+            return [scale * sum(y[j] * Lam[j][k] for j in range(r)) for k in range(r)]
+
+        # the torsion parts of p^kappa W_1 = {(mu*tau(y), mu*Lam^t y)}
+        fibre = {}
+        Y0 = [tuple(tor.exponent * int(i == j) for j in range(r)) for i in range(r)]
+        for y in itertools.product(range(tor.exponent), repeat=r):
+            D = tor.mul(mu, tor.combination(y, tau))
+            if D == tor.zero:
+                Y0.append(y)
+            fibre.setdefault(D, y)
+        Omega = _hnf([times_lattice(y, mu) for y in _hnf(Y0, r)], r)
+        allowed = {t: set() for t in range(nt)}
+        for rec in records:
+            ts, ks = rec["coset"]
+            n = [c % mu for c in rec["zero"]]
+            tR = tor.add[ts][tor.combination(n, tau)]
+            aR = [k + c for k, c in zip(ks, times_lattice(n))]
+            points = [(tR, aR)]
+            if negatives:
+                points.append((tor.neg[tR], [-c for c in aR]))
+            for tP, aP in points:
+                for t in range(nt):
+                    D = tor.add[t][tor.neg[tP]]
+                    if D in fibre:
+                        a = [c + e for c, e in zip(aP, times_lattice(fibre[D], mu))]
+                        allowed[t].add(_reduce_mod(a, Omega))
+        allowed = {t: sorted(v) for t, v in allowed.items()}
+        return {"p": res["p"], "M": [[int(i == j) for j in range(r)] for i in range(r)],
+                "Omega": Omega, "allowed": allowed,
+                "size": max(len(v) for v in allowed.values())}
+
+    def _sieve_prime(self, W, g3, F, gens, tor, ell):
+        r"""
+        Return the data of the auxiliary prime ``ell`` for the Mordell-Weil
+        sieve, or ``None`` if ``ell`` cannot be used.
+
+        The prime `\ell` must be odd and unramified in `K`. If it is inert,
+        the model of :meth:`_local_model` is used, as in the conditions (2.13)
+        of [FW1999]_. Otherwise `W` must have good reduction and `g_3` must be
+        a unit at every prime `v` above `\ell`. A point `R = T_t + \sum_i a_i
+        P_i` with `u(R) \in \QQ` reduces at every `v` to a point with the same
+        value `\tilde u \in \GF{\ell}`, or to `0` at every `v` if `u(R)` is not
+        `\ell`-integral ([Mou2014]_, Theorem 4.1). In discrete logarithms in
+        `\prod_v \tilde W(k_v)` this reads `\log \tilde T_t + M a \in D
+        \pmod{\Omega}`.
+
+        OUTPUT: a dictionary with the keys ``"p"``, ``"M"``, ``"Omega"``,
+        ``"torsion"`` (the discrete logarithms of the reduced torsion points),
+        ``"points"`` (the tuples of reduced points allowed by the condition),
+        ``"size"`` (their number), ``"dlog"`` (the discrete logarithm of a
+        tuple of points), ``"dlogs"`` (the same for a list of tuples, faster)
+        and ``"reduce"`` (the reduction map `W(K) \to \prod_v \tilde W(k_v)`).
+        The key ``"allowed"`` is added by :meth:`_mordell_weil_sieve` when the
+        prime is used.
+
+        EXAMPLES:
+
+        In `\QQ(\beta)`, `\beta^3 + \beta + 1 = 0`, the prime `7` is inert, `13`
+        is the product of two primes and `47` splits completely::
+
+            sage: R.<x> = QQ[]
+            sage: C = EllipticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1))
+            sage: F = C.factors()[0]
+            sage: W, g3 = C._auxiliary_curve(C.classes()[0]["representative"], F)
+            sage: mw = C._mordell_weil(W, (0, 0))
+            sage: tor = _TorsionGroup(mw["torsion"])
+            sage: [len(F["field"].primes_above(q)) for q in (7, 13, 47)]
+            [1, 2, 3]
+            sage: cs = [C._sieve_prime(W, g3, F, mw["gens"], tor, q) for q in (7, 13, 47)]
+            sage: [len(c["points"][0]) for c in cs]
+            [1, 2, 3]
+
+        The known solutions satisfy the conditions::
+
+            sage: known = C._known_points_by_coordinates(W, g3, mw["gens"], tor, 3)
+            sage: def ok(c, t, a):
+            ....:     mods = [row[i] for i, row in enumerate(c["Omega"])]
+            ....:     v = tuple((c["torsion"][t][i] + sum(c["M"][i][k] * a[k] for k in range(len(a)))) % m
+            ....:               for i, m in enumerate(mods))
+            ....:     return v in set(c["dlog"](P) for P in c["points"])
+            sage: all(ok(c, t, a) for c in cs for t, a, u in known)
+            True
+            sage: all(c["dlogs"](c["points"]) == [c["dlog"](P) for P in c["points"]] for c in cs)
+            True
+        """
+        K = F["field"]
+        if ell == 2 or K.discriminant() % ell == 0:
+            return None
+        loc = self._local_model(W, g3, F, ell)
+        components = []
+        if loc is not None:
+            # inert: the model of (2.13), with theta = c0 X' in place of u
+            k, c0t = loc["Fres"], loc["Fres"](loc["c0"])
+            components.append((loc["Wt"], loc["red"], lambda x, k=k, c=c0t: k(x) / c))
+        else:
+            primes = K.primes_above(ell)
+            if len(primes) == 1:
+                return None
+            a_inv = W.a_invariants()
+            for v in primes:
+                if (any(K(c).valuation(v) < 0 for c in a_inv)
+                        or W.discriminant().valuation(v) != 0 or K(g3).valuation(v) != 0):
+                    return None
+                k = K.residue_field(v)
+                Wt = EllipticCurve(k, [k(c) for c in a_inv])
+
+                def red(R, v=v, k=k, Wt=Wt):
+                    if R.is_zero() or R[0].valuation(v) < 0:
+                        return Wt(0)
+                    return Wt(k(R[0]), k(R[1]))
+
+                components.append((Wt, red, lambda x, k=k, g=k(g3): k(x) * g))
+        groups = []
+        for Wt, _, _ in components:
+            A = Wt.abelian_group()
+            groups.append((A, [int(e) for e in A.generator_orders()]))
+
+        def dl(points):
+            return sum((tuple(int(c) % e for c, e in zip(A.discrete_log(R), inv))
+                        for (A, inv), R in zip(groups, points)), ())
+
+        def dlogs(tuples):
+            # many discrete logarithms: a group is listed in a table when this
+            # costs fewer additions than Sage's discrete_log (about 400 each)
+            tables = []
+            for A, inv in groups:
+                if not inv or prod(inv) > min(300000, 400 * len(tuples)):
+                    tables.append(None)
+                    continue
+                g = [G.element() for G in A.gens()]
+                table, R2 = {}, g[0].curve()(0)
+                for c2 in range(inv[1] if len(inv) > 1 else 1):
+                    R = R2
+                    for c1 in range(inv[0]):
+                        table[tuple(R)] = (c1, c2)[:len(inv)]
+                        R += g[0]
+                    if len(inv) > 1:
+                        R2 += g[1]
+                tables.append(table)
+            out = []
+            for points in tuples:
+                v = ()
+                for table, (A, inv), R in zip(tables, groups, points):
+                    if table is None:
+                        v += tuple(int(c) % e for c, e in zip(A.discrete_log(R), inv))
+                    else:
+                        v += table[tuple(R)]
+                out.append(v)
+            return out
+
+        def reduce(R):
+            return tuple(red(R) for _, red, _ in components)
+
+        mods = [e for _, inv in groups for e in inv]
+        logs = dlogs([reduce(P) for P in gens] + [reduce(T) for T in tor.points])
+        dP, dT = logs[:len(gens)], logs[len(gens):]
+        lists = [[Wt.lift_x(X(x), all=True) for x in range(ell)] for Wt, _, X in components]
+        points = [tuple(Wt(0) for Wt, _, _ in components)]
+        for x in range(ell):
+            points += list(itertools.product(*[lst[x] for lst in lists]))
+        return {"p": ZZ(ell), "M": [[v[i] for v in dP] for i in range(len(mods))],
+                "Omega": [[e if i == j else 0 for j in range(len(mods))]
+                          for i, e in enumerate(mods)],
+                "torsion": dT, "points": points,
+                "size": len(points), "dlog": dl, "dlogs": dlogs, "reduce": reduce}
+
+    def _mordell_weil_sieve(self, W, g3, F, gens, tor, base, good):
+        r"""
+        Try to show that the cosets with the status ``"unknown"`` in the
+        analysis ``base`` of a prime `p_0` contain no point with `u \in \QQ`.
+
+        This is the Mordell-Weil sieve of [Mou2014]_, Theorem 4.1, with `L =
+        W(K)` (so `N = 1`), combined with the `p`-adic information of the good
+        primes ``good``. The auxiliary primes are the first `60` odd primes
+        that :meth:`_sieve_prime` accepts (inert or not).
+
+        For each unknown coset `S` and each torsion point `T_t`, the possible
+        vectors `a` of `R = T_t + \sum_i a_i P_i` start as one residue class
+        modulo the lattice `\Omega_0` of `p_0^\kappa W_1` (the zero of `S`). A
+        prime `q` with condition `M a \in D_t \pmod{\Omega_q}` replaces the
+        lattice `L` by `L' = \{l \in L : M l \in \Omega_q\}` and each residue
+        `w` modulo `L` by the residues `w + l` modulo `L'` (`l \in L`) that
+        satisfy the condition. The coset contains no solution when no
+        residue is left. The primes are taken in the order that makes the
+        expected number of residues smallest.
+
+        OUTPUT: a dictionary with the keys ``"success"``, ``"primes"`` (the
+        primes used, in order) and ``"cosets"`` (for each unknown coset, the
+        number of residues left, ``0`` if it is excluded).
+        """
+        r, nt = len(gens), len(tor.points)
+        unknown = [rec for rec in base["cosets"] if rec["status"] == "unknown"]
+        start = self._padic_classes(base, tor, [], negatives=False)["Omega"]
+        conditions = []
+        for res in good:
+            if res is not base:
+                recs = [rec for rec in res["cosets"] if rec["status"] == "unknown"]
+                conditions.append(self._padic_classes(res, tor, recs))
+        used = set(int(res["p"]) for res in good)
+        pool = []
+        for ell in prime_range(3, 2000):
+            if len(pool) >= 60:
+                break
+            if ell not in used:
+                c = self._sieve_prime(W, g3, F, gens, tor, ell)
+                if c is not None:
+                    pool.append(c)
+        conditions += pool
+
+        # The primes are added greedily; if residues are left, more primes
+        # are added and the sieve is run again on the cosets that are left.
+        chain, state = [], {"L": start, "expected": 1, "remaining": conditions}
+
+        def extend(target):
+            while state["remaining"] and state["expected"] > target and len(chain) < 60:
+                options = []
+                for c in state["remaining"]:
+                    S = _LatticeCongruence(state["L"], c["M"], c["Omega"])
+                    options.append((QQ(c["size"]) / S.cokernel_order, int(c["p"]), c, S))
+                g, _, c, S = min(options, key=lambda o: (o[0], o[1]))
+                chain.append((c, S))
+                state["remaining"] = [o[2] for o in options if o[2] is not c]
+                state["L"] = S.kernel
+                state["expected"] *= g
+            # discrete logarithms of the allowed points at the new primes
+            aux = [c for c, _ in chain if "points" in c and "allowed" not in c]
+            logs = _parallel_map(lambda c: c["dlogs"](c["points"]), aux, self.ncpu)
+            for c, lg in zip(aux, logs):
+                mods = [row[i] for i, row in enumerate(c["Omega"])]
+                c["allowed"] = {t: sorted(set(tuple((x - y) % e for x, y, e
+                                                    in zip(v, c["torsion"][t], mods))
+                                              for v in lg)) for t in range(nt)}
+
+        cap = 200000
+
+        def sieve(rec):
+            first = self._padic_classes(base, tor, [rec], negatives=False)["allowed"]
+            left = 0
+            for t in range(nt):
+                residues = set(first[t])
+                for c, S in chain:
+                    if not residues or len(residues) > cap:
+                        break
+                    M, targets = c["M"], c["allowed"][t]
+                    new = set()
+                    for w in residues:
+                        Mw = [sum(row[k] * w[k] for k in range(r)) for row in M]
+                        for tg in targets:
+                            l = S.solve([x - y for x, y in zip(tg, Mw)])
+                            if l is not None:
+                                new.add(_reduce_mod([x + y for x, y in zip(w, l)], S.kernel))
+                    residues = new
+                left += len(residues)
+            return left
+
+        left = {}
+        for target in (1e-4, 1e-12, 1e-30):
+            length = len(chain)
+            extend(target)
+            todo = [rec for rec in unknown if left.get(rec["coset"]) != 0]
+            if left and len(chain) == length:
+                break
+            self._print("    sieve primes: %s" % [int(c["p"]) for c, _ in chain])
+            for rec, n in zip(todo, _parallel_map(sieve, todo, self.ncpu)):
+                left[rec["coset"]] = n
+            if not any(left.values()):
+                break
+        return {"success": not any(left.values()), "primes": [int(c["p"]) for c, _ in chain],
+                "cosets": [(rec["coset"], left[rec["coset"]]) for rec in unknown]}
+
+    def _bruin_chabauty(self, W, g3, F, gens, torsion):
+        r"""
+        Find the points of `W(K)` with `u \in \QQ \cup \{\infty\}` when `W(K)`
+        has rank `r` with `1 \le r < d = [K:\QQ]`, generated by ``gens``
+        modulo ``torsion``.
+
+        The steps are:
+
+        1. Search for solutions `T + \sum_i a_i P_i` with small `|a_i|`.
+        2. For primes `p` that satisfy the conditions (2.13) of [FW1999]_,
+           analyse the cosets of the kernel of reduction with Lemma 4.1 of
+           [Bru2003]_ (see :meth:`_cosets_at_prime`). A prime is *good* if
+           every coset is handled: each known solution is the only solution of
+           its coset, and each other coset is empty or has one unknown
+           `p`-adic zero.
+        3. Collect up to three good primes; the base prime is the one with
+           the fewest unknown zeros.
+        4. Exclude the unknown zeros with the Mordell-Weil sieve (see
+           :meth:`_mordell_weil_sieve`).
+
+        OUTPUT: a triple ``(success, u_values, info)``; ``info`` is a
+        dictionary with the keys ``"attempts"`` (the analyses of the primes),
+        ``"base"`` (the base prime), ``"sieve"`` and ``"reason"``.
+
+        EXAMPLES:
+
+        The auxiliary curve of rank `2` of :meth:`_cosets_at_prime`: the sieve
+        rules out the two unknown `5`-adic zeros, so the only solutions are
+        the known ones::
+
+            sage: R.<x> = QQ[]
+            sage: C = EllipticChabautyBielliptic(HyperellipticCurve(x^6 - 4*x^4 - 4*x^2 + 4))
+            sage: F = C.factors()[0]
+            sage: W, g3 = C._auxiliary_curve(C.classes()[1]["representative"], F)
+            sage: mw = C._mordell_weil(W, (1, 0), C._known_points_on(W, g3))
+            sage: F["degree"], mw["rank"], len(mw["torsion"])
+            (3, 2, 2)
+            sage: ok, u_values, info = C._bruin_chabauty(W, g3, F, mw["gens"], mw["torsion"])  # long time
+            sage: ok, u_values, info["base"]                     # long time
+            (True, [+Infinity, 0], 5)
+            sage: [n for S, n in info["sieve"]["cosets"]]        # long time
+            [0, 0]
+        """
+        tor = _TorsionGroup(torsion)
+        r, d = len(gens), F["degree"]
+        bound = self.search_bound if r == 1 else max(2, self.search_bound // 2)
+        known = self._known_points_by_coordinates(W, g3, gens, tor, bound)
+        u_values = _unique([u for _, _, u in known])
+        info = {"attempts": [], "base": None, "sieve": None, "reason": None}
+        candidates = self.primes if self.primes is not None else prime_range(3, 1000)
+        good = []
+        for p in candidates:
+            if self.primes is None and (len(good) >= 3 or len(info["attempts"]) >= 10
+                                        or p**d > 10**6):
+                break
+            res = self._cosets_at_prime(W, g3, F, gens, tor, p, known)
+            if res is None:
+                continue
+            info["attempts"].append(res)
+            count = {}
+            for rec in res["cosets"]:
+                count[rec["status"]] = count.get(rec["status"], 0) + 1
+            self._print("    p = %s: %s" % (p, ", ".join("%s %s" % (v, k) for k, v in sorted(count.items()))))
+            if res["success"]:
+                good.append(res)
+        if not good:
+            info["reason"] = "Lemma 4.1 failed at every prime that was tried"
+            return False, None, info
+        base = min(good, key=lambda res: (sum(rec["status"] == "unknown" for rec in res["cosets"]),
+                                          res["p"]))
+        info["base"] = base["p"]
+        if all(rec["status"] != "unknown" for rec in base["cosets"]):
+            return True, u_values, info
+        sv = self._mordell_weil_sieve(W, g3, F, gens, tor, base, good)
+        info["sieve"] = sv
+        if sv["success"]:
+            return True, u_values, info
+        info["reason"] = ("the Mordell-Weil sieve (base prime %s, primes %s) left %s"
+                          % (base["p"], sv["primes"],
+                             ", ".join("%s residues in the coset %s" % (n, S)
+                                       for S, n in sv["cosets"] if n)))
+        return False, None, info
+
+    # ------------------------------------------------------------------
     # Putting it together
     # ------------------------------------------------------------------
 
@@ -1614,24 +2657,28 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
                 if r >= d:
                     reasons.append("%s: rank %s is not smaller than the degree" % (where, r))
                     continue
-                if r > 1:
-                    reasons.append("%s: rank %s over a cubic field is not implemented yet"
-                                   % (where, r))
-                    continue
-                ok, us, attempts = self._rank_one_chabauty(W, g3, F, mw["gens"][0],
-                                                           mw["torsion"])
+                if r == 1:
+                    ok, us, attempts = self._rank_one_chabauty(W, g3, F, mw["gens"][0],
+                                                               mw["torsion"])
+                    if ok:
+                        u_values += us
+                        resolved = True
+                        break
+                    if not attempts:
+                        reasons.append("%s: rank 1, but no suitable prime was found" % where)
+                    for a in attempts:
+                        fail = a["failure"]
+                        reasons.append("%s: rank 1, at p = %s the coset %s + %s*P has "
+                                       "Strassmann bound %s but the known solutions are n = %s"
+                                       % (where, a["p"], fail["coset"][0], fail["coset"][1],
+                                          fail["bound"], fail["known"]))
+                    self._print("    Strassmann failed; trying Lemma 4.1 and the sieve")
+                ok, us, info = self._bruin_chabauty(W, g3, F, mw["gens"], mw["torsion"])
                 if ok:
                     u_values += us
                     resolved = True
                     break
-                if not attempts:
-                    reasons.append("%s: rank 1, but no suitable prime was found" % where)
-                for a in attempts:
-                    fail = a["failure"]
-                    reasons.append("%s: rank 1, at p = %s the coset %s + %s*P has Strassmann "
-                                   "bound %s but the known solutions are n = %s"
-                                   % (where, a["p"], fail["coset"][0], fail["coset"][1],
-                                      fail["bound"], fail["known"]))
+                reasons.append("%s: rank %s, %s" % (where, r, info["reason"]))
             status.append("resolved" if resolved else "unresolved")
             if not resolved:
                 unresolved.append({"quotient": self.quotient, "class": R,
