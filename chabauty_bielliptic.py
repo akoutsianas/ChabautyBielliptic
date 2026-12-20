@@ -583,6 +583,48 @@ class _TorsionGroup:
         return res
 
 
+def _point_log(A):
+    r"""
+    Return the orders of the generators of the group ``A`` of points of an
+    elliptic curve over a finite field, and the discrete logarithm with
+    respect to these generators.
+
+    ``A`` is ``E.abelian_group()``. The logarithm uses PARI (through
+    ``log`` of the points), which is much faster than ``A.discrete_log``
+    when the order of ``A`` has a large prime factor. It gives the same
+    coordinates, reduced modulo the orders.
+
+    EXAMPLES::
+
+        sage: E = EllipticCurve(GF(101), [0, 3, 0, 5, 0])
+        sage: A = E.abelian_group()
+        sage: inv, log = _point_log(A)
+        sage: inv
+        [96]
+        sage: P = E.random_point()
+        sage: log(P) == tuple(int(c) % e for c, e in zip(A.discrete_log(P), inv))
+        True
+        sage: E = EllipticCurve(GF(97), [0, 0, 0, -1, 0])
+        sage: inv, log = _point_log(E.abelian_group())
+        sage: g = [G.element() for G in E.abelian_group().gens()]
+        sage: a = log(E.random_point()); a == log(a[0] * g[0] + a[1] * g[1])
+        True
+    """
+    inv = [int(e) for e in A.generator_orders()]   # the orders of A.gens()
+    g = [G.element() for G in A.gens()]
+    if not g:
+        return inv, lambda R: ()
+    base = g[0] if len(g) == 1 else tuple(g)
+
+    def log(R):
+        a = R.log(base)
+        if len(g) == 1:
+            a = (a,)
+        return tuple(int(c) % e for c, e in zip(a, inv))
+
+    return inv, log
+
+
 def _parallel_map(function, inputs, ncpu=1):
     r"""
     Return ``[function(x) for x in inputs]``, computed by at most ``ncpu``
@@ -1263,10 +1305,12 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
       They are trusted to generate a subgroup of finite index; the code
       saturates them.
     - ``use_both_quotients`` -- boolean (default: ``True``)
-    - ``ncpu`` -- integer (default: ``1``); the number of processes for the
-      work on each coset (its power series and Lemma 4.1, and its sieve) and
-      for the discrete logarithms of the sieve. The setup of each prime runs
-      in one process, so the gain is small when there are few cosets
+    - ``ncpu`` -- integer (default: ``1``); the number of processes. With
+      ``ncpu > 1`` several primes `p` are analysed at the same time (one
+      process for each prime, or one for each coset when a single prime is
+      analysed), the auxiliary primes of the sieve are set up in parallel,
+      and the sieve of each coset runs in its own process. The result does
+      not depend on ``ncpu``
     - ``up_to_auto``, ``verbose`` -- see :class:`ChabautyBielliptic`
 
     EXAMPLES:
@@ -2014,12 +2058,7 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
         Pt = [red(P) for P in gens]
         Tt = [red(T) for T in tor.points]
         tor_t = {tuple(T): t for t, T in enumerate(Tt)}
-        A = Wt.abelian_group()
-        inv = [int(e) for e in A.generator_orders()]   # the orders of A.gens()
-
-        def dl(R):
-            return tuple(int(c) % e for c, e in zip(A.discrete_log(R), inv))
-
+        inv, dl = _point_log(Wt.abelian_group())
         dT = [dl(R) for R in Tt]
         dP = [dl(R) for R in Pt]
         Mred = [[v[i] for v in dP] for i in range(len(inv))]
@@ -2382,17 +2421,16 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
         groups = []
         for Wt, _, _ in components:
             A = Wt.abelian_group()
-            groups.append((A, [int(e) for e in A.generator_orders()]))
+            groups.append((A, _point_log(A)))
 
         def dl(points):
-            return sum((tuple(int(c) % e for c, e in zip(A.discrete_log(R), inv))
-                        for (A, inv), R in zip(groups, points)), ())
+            return sum((log(R) for (_, (_, log)), R in zip(groups, points)), ())
 
         def dlogs(tuples):
             # many discrete logarithms: a group is listed in a table when this
-            # costs fewer additions than Sage's discrete_log (about 400 each)
+            # costs fewer additions than the logarithms (about 400 each)
             tables = []
-            for A, inv in groups:
+            for A, (inv, _) in groups:
                 if not inv or prod(inv) > min(300000, 400 * len(tuples)):
                     tables.append(None)
                     continue
@@ -2409,18 +2447,15 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
             out = []
             for points in tuples:
                 v = ()
-                for table, (A, inv), R in zip(tables, groups, points):
-                    if table is None:
-                        v += tuple(int(c) % e for c, e in zip(A.discrete_log(R), inv))
-                    else:
-                        v += table[tuple(R)]
+                for table, (_, (_, log)), R in zip(tables, groups, points):
+                    v += log(R) if table is None else table[tuple(R)]
                 out.append(v)
             return out
 
         def reduce(R):
             return tuple(red(R) for _, red, _ in components)
 
-        mods = [e for _, inv in groups for e in inv]
+        mods = [e for _, (inv, _) in groups for e in inv]
         logs = dlogs([reduce(P) for P in gens] + [reduce(T) for T in tor.points])
         dP, dT = logs[:len(gens)], logs[len(gens):]
         lists = [[Wt.lift_x(X(x), all=True) for x in range(ell)] for Wt, _, X in components]
@@ -2441,7 +2476,14 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
         This is the Mordell-Weil sieve of [Mou2014]_, Theorem 4.1, with `L =
         W(K)` (so `N = 1`), combined with the `p`-adic information of the good
         primes ``good``. The auxiliary primes are the first `60` odd primes
-        that :meth:`_sieve_prime` accepts (inert or not).
+        that :meth:`_sieve_prime` accepts (inert or not). With ``ncpu > 1``
+        they are set up in parallel; a process sends back only the matrices,
+        so the discrete logarithms of the allowed points of a chosen prime
+        are computed again in one process. If that process uses other
+        generators of the groups of points, the congruence of the prime is
+        computed again; its kernel and the index of its image do not depend
+        on the generators, so the choice of the primes stays valid (this is
+        checked).
 
         For each unknown coset `S` and each torsion point `T_t`, the possible
         vectors `a` of `R = T_t + \sum_i a_i P_i` start as one residue class
@@ -2466,15 +2508,25 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
                 recs = [rec for rec in res["cosets"] if rec["status"] == "unknown"]
                 conditions.append(self._padic_classes(res, tor, recs))
         used = set(int(res["p"]) for res in good)
-        pool = []
-        for ell in prime_range(3, 2000):
-            if len(pool) >= 60:
-                break
-            if ell not in used:
-                c = self._sieve_prime(W, g3, F, gens, tor, ell)
-                if c is not None:
-                    pool.append(c)
-        conditions += pool
+        parallel = self.ncpu > 1
+
+        def make(ell):
+            c = self._sieve_prime(W, g3, F, gens, tor, ell)
+            if c is None or not parallel:
+                return c
+            # a process cannot send back the functions of c
+            return {key: c[key] for key in ("p", "M", "Omega", "torsion", "size")}
+
+        # the first 60 primes that _sieve_prime accepts, set up in batches
+        pool, pos = [], 0
+        candidates = [ell for ell in prime_range(3, 2000) if ell not in used]
+        while len(pool) < 60 and pos < len(candidates):
+            size = 60 - len(pool)
+            if parallel:
+                size = max(size + 8, 4 * self.ncpu)
+            batch, pos = candidates[pos:pos + size], pos + size
+            pool += [c for c in _parallel_map(make, batch, self.ncpu) if c is not None]
+        conditions += pool[:60]
 
         # The primes are added greedily; if residues are left, more primes
         # are added and the sieve is run again on the cosets that are left.
@@ -2487,18 +2539,39 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
                     S = _LatticeCongruence(state["L"], c["M"], c["Omega"])
                     options.append((QQ(c["size"]) / S.cokernel_order, int(c["p"]), c, S))
                 g, _, c, S = min(options, key=lambda o: (o[0], o[1]))
-                chain.append((c, S))
+                chain.append((c, S, state["L"]))
                 state["remaining"] = [o[2] for o in options if o[2] is not c]
                 state["L"] = S.kernel
                 state["expected"] *= g
             # discrete logarithms of the allowed points at the new primes
-            aux = [c for c, _ in chain if "points" in c and "allowed" not in c]
-            logs = _parallel_map(lambda c: c["dlogs"](c["points"]), aux, self.ncpu)
-            for c, lg in zip(aux, logs):
+            new = [i for i, (c, _, _) in enumerate(chain) if "allowed" not in c]
+
+            def logs_of(c):
+                if "dlogs" in c:
+                    return {"logs": c["dlogs"](c["points"])}
+                d = self._sieve_prime(W, g3, F, gens, tor, c["p"])
+                return {"M": d["M"], "Omega": d["Omega"], "torsion": d["torsion"],
+                        "logs": d["dlogs"](d["points"])}
+
+            for i, lg in zip(new, _parallel_map(logs_of, [chain[i][0] for i in new], self.ncpu)):
+                c, S, L0 = chain[i]
+                if "M" in lg:
+                    # This process may have chosen other generators of the
+                    # groups of points, so M can change. The lattice of the l
+                    # with sum l_i P_i = 0 at every v, and the index of the
+                    # image, do not depend on the generators.
+                    if (lg["M"], lg["Omega"]) != (c["M"], c["Omega"]):
+                        S2 = _LatticeCongruence(L0, lg["M"], lg["Omega"])
+                        if S2.kernel != S.kernel or S2.cokernel_order != S.cokernel_order:
+                            raise RuntimeError("the sieve condition at %s depends on the "
+                                               "generators: this is a bug" % c["p"])
+                        S = S2
+                    c.update(M=lg["M"], Omega=lg["Omega"], torsion=lg["torsion"])
+                    chain[i] = (c, S, L0)
                 mods = [row[i] for i, row in enumerate(c["Omega"])]
                 c["allowed"] = {t: sorted(set(tuple((x - y) % e for x, y, e
                                                     in zip(v, c["torsion"][t], mods))
-                                              for v in lg)) for t in range(nt)}
+                                              for v in lg["logs"])) for t in range(nt)}
 
         cap = 200000
 
@@ -2507,7 +2580,7 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
             left = 0
             for t in range(nt):
                 residues = set(first[t])
-                for c, S in chain:
+                for c, S, _ in chain:
                     if not residues or len(residues) > cap:
                         break
                     M, targets = c["M"], c["allowed"][t]
@@ -2529,12 +2602,12 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
             todo = [rec for rec in unknown if left.get(rec["coset"]) != 0]
             if left and len(chain) == length:
                 break
-            self._print("    sieve primes: %s" % [int(c["p"]) for c, _ in chain])
+            self._print("    sieve primes: %s" % [int(c["p"]) for c, _, _ in chain])
             for rec, n in zip(todo, _parallel_map(sieve, todo, self.ncpu)):
                 left[rec["coset"]] = n
             if not any(left.values()):
                 break
-        return {"success": not any(left.values()), "primes": [int(c["p"]) for c, _ in chain],
+        return {"success": not any(left.values()), "primes": [int(c["p"]) for c, _, _ in chain],
                 "cosets": [(rec["coset"], left[rec["coset"]]) for rec in unknown]}
 
     def _bruin_chabauty(self, W, g3, F, gens, torsion):
@@ -2586,22 +2659,51 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
         known = self._known_points_by_coordinates(W, g3, gens, tor, bound)
         u_values = _unique([u for _, _, u in known])
         info = {"attempts": [], "base": None, "sieve": None, "reason": None}
-        candidates = self.primes if self.primes is not None else prime_range(3, 1000)
-        good = []
-        for p in candidates:
-            if self.primes is None and (len(good) >= 3 or len(info["attempts"]) >= 10
-                                        or p**d > 10**6):
-                break
-            res = self._cosets_at_prime(W, g3, F, gens, tor, p, known)
-            if res is None:
-                continue
-            info["attempts"].append(res)
-            count = {}
-            for rec in res["cosets"]:
-                count[rec["status"]] = count.get(rec["status"], 0) + 1
-            self._print("    p = %s: %s" % (p, ", ".join("%s %s" % (v, k) for k, v in sorted(count.items()))))
-            if res["success"]:
-                good.append(res)
+        if self.primes is not None:
+            candidates = list(self.primes)
+        else:
+            candidates = [p for p in prime_range(3, 1000) if p**d <= 10**6]
+
+        def enough():
+            return self.primes is None and (len(good) >= 3 or len(info["attempts"]) >= 10)
+
+        def at_prime(p):
+            # one process for each prime, so its cosets are done in this process
+            saved, self.ncpu = self.ncpu, 1
+            try:
+                return self._cosets_at_prime(W, g3, F, gens, tor, p, known)
+            finally:
+                self.ncpu = saved
+
+        # With ncpu > 1, a batch of primes (that satisfy (2.13)) is done in
+        # parallel. The batch has no more primes than can still be used, and
+        # the results are read in order, so the same primes are used as in a
+        # computation with one process.
+        good, pos = [], 0
+        while pos < len(candidates) and not enough():
+            size = self.ncpu
+            if self.primes is None:
+                size = min(size, 3 - len(good), 10 - len(info["attempts"]))
+            batch = []
+            while pos < len(candidates) and len(batch) < size:
+                p, pos = candidates[pos], pos + 1
+                if self.ncpu == 1 or self._local_model(W, g3, F, p) is not None:
+                    batch.append(p)
+            if len(batch) == 1:
+                results = [self._cosets_at_prime(W, g3, F, gens, tor, batch[0], known)]
+            else:
+                results = _parallel_map(at_prime, batch, self.ncpu)
+            for p, res in zip(batch, results):
+                if res is None or enough():
+                    continue
+                info["attempts"].append(res)
+                count = {}
+                for rec in res["cosets"]:
+                    count[rec["status"]] = count.get(rec["status"], 0) + 1
+                self._print("    p = %s: %s" % (p, ", ".join("%s %s" % (v, k)
+                                                          for k, v in sorted(count.items()))))
+                if res["success"]:
+                    good.append(res)
         if not good:
             info["reason"] = "Lemma 4.1 failed at every prime that was tried"
             return False, None, info
