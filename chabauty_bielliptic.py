@@ -478,6 +478,39 @@ def _decompose(v, H):
     return tuple(w), tuple(n)
 
 
+def _short_representative(v, H):
+    r"""
+    Return a short vector of the class `v + L`, where `L` is the lattice
+    spanned by the rows ``H`` (of full rank).
+
+    The vector of `L` closest to `v` is found by rounding the coordinates of
+    `v` with respect to an LLL-reduced basis of `L` (Babai), and by trying
+    the neighbours of the rounded point. When `L` has no short vectors, this
+    gives the shortest vector of `v + L`.
+
+    EXAMPLES::
+
+        sage: _short_representative((7, -1), [(4, 2), (0, 6)])
+        (-1, 1)
+        sage: _short_representative((7,), [(12,)]), _short_representative((5,), [(12,)])
+        ((-5,), (5,))
+        sage: _short_representative((10**9 + 3, 2 - 10**9), [(10**9, 0), (0, 10**9)])
+        (3, 2)
+    """
+    r = len(v)
+    B = matrix(ZZ, [list(row) for row in H]).LLL()
+    x = B.solve_left(vector(QQ, list(v)))
+    centre = [c.round() for c in x]
+    best = None
+    for e in itertools.product((-1, 0, 1), repeat=r):
+        y = vector(ZZ, [c + ei for c, ei in zip(centre, e)])
+        a = tuple(int(c) for c in vector(ZZ, list(v)) - y * B)
+        key = (sum(c * c for c in a), a)
+        if best is None or key < best:
+            best = key
+    return best[1]
+
+
 class _LatticeCongruence:
     r"""
     The congruence `M l \equiv t \pmod{\Omega}` for `l` in a lattice `L
@@ -878,6 +911,30 @@ def _simon_two_descent_nf(E, lim1=2, lim3=4, limtriv=2, maxprob=20,
 # The base class
 # ======================================================================
 
+class MordellWeilError(RuntimeError):
+    r"""
+    The error raised when a Mordell-Weil group that a method needs cannot be
+    computed, for example when Simon's 2-descent does not determine the rank
+    of an auxiliary curve.
+
+    The message explains the case and what can be done. The attributes
+    ``curve`` (the elliptic curve), ``field`` (its field of definition) and
+    ``bounds`` (the known lower and upper bound for the rank, or ``None``)
+    describe it.
+
+    EXAMPLES::
+
+        sage: err = MordellWeilError("an example", curve=EllipticCurve([0, 1]), field=QQ, bounds=(0, 1))
+        sage: err.bounds, isinstance(err, RuntimeError)
+        ((0, 1), True)
+    """
+    def __init__(self, message, curve=None, field=None, bounds=None):
+        RuntimeError.__init__(self, message)
+        self.curve = curve
+        self.field = field
+        self.bounds = bounds
+
+
 class ChabautyBielliptic:
     r"""
     Rational points on the bielliptic genus `2` curve
@@ -1063,14 +1120,30 @@ class ChabautyBielliptic:
         key = ("mw", i)
         if key not in self._cache:
             E = self.E1 if i == 1 else self.E2
+
+            def failure(problem):
+                return MordellWeilError(
+                    "cannot compute the Mordell-Weil group of E%s(Q), where\n    E%s: %s.\n"
+                    "%s. Both methods need this group: elliptic curve Chabauty uses "
+                    "E%s(Q)/2E%s(Q), and quadratic Chabauty uses generators of E1(Q) "
+                    "and E2(Q)." % (i, i, E, problem, i, i), curve=E, field=QQ)
+
             try:
                 rank = E.rank()
             except RuntimeError:
                 # analytic rank 0 or 1 is enough for a proof
-                rank = E.rank(only_use_mwrank=False)
-            gens = list(E.gens()) if rank > 0 else []
+                try:
+                    rank = E.rank(only_use_mwrank=False)
+                except RuntimeError as err:
+                    raise failure("Neither mwrank nor the analytic rank determines the "
+                                  "rank (%s)" % err) from err
+            try:
+                gens = list(E.gens()) if rank > 0 else []
+            except RuntimeError as err:
+                raise failure("mwrank cannot find generators (%s)" % err) from err
             if len(gens) != rank:
-                raise RuntimeError("could not find generators of E%s(QQ)" % i)
+                raise failure("mwrank finds %s independent points, but the rank is %s"
+                              % (len(gens), rank))
             T = E.torsion_subgroup()
             self._cache[key] = {"rank": ZZ(rank),
                                 "gens": gens,
@@ -1297,7 +1370,8 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
     - ``search_bound`` -- integer (default: ``20``); the points `T + kP` with
       `|k| \le` ``search_bound`` are searched for solutions. In rank `r \ge 2`
       the points `T + \sum_i k_i P_i` with `|k_i| \le` ``search_bound/2`` are
-      searched
+      searched. A solution outside this box (but with `|k_i|` at most ten
+      times the box) is still found among the residues of the sieve
     - ``generators`` -- dictionary or ``None`` (default); generators of
       `W(K)` modulo torsion for auxiliary curves where Sage cannot find them.
       The keys are the pairs ``(class index, factor index)`` shown by
@@ -2468,7 +2542,7 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
                 "torsion": dT, "points": points,
                 "size": len(points), "dlog": dl, "dlogs": dlogs, "reduce": reduce}
 
-    def _mordell_weil_sieve(self, W, g3, F, gens, tor, base, good):
+    def _mordell_weil_sieve(self, W, g3, F, gens, tor, base, good, cache=None, stop=None):
         r"""
         Try to show that the cosets with the status ``"unknown"`` in the
         analysis ``base`` of a prime `p_0` contain no point with `u \in \QQ`.
@@ -2495,9 +2569,19 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
         residue is left. The primes are taken in the order that makes the
         expected number of residues smallest.
 
+        The dictionary ``cache``, if given, keeps the auxiliary primes for
+        the next call with the same good primes (for example with another
+        base prime). The function ``stop``, if given, is called with the
+        output after each round of primes; when it returns ``True`` the sieve
+        stops (for example because the residues contain a solution, which no
+        prime can rule out).
+
         OUTPUT: a dictionary with the keys ``"success"``, ``"primes"`` (the
-        primes used, in order) and ``"cosets"`` (for each unknown coset, the
-        number of residues left, ``0`` if it is excluded).
+        primes used, in order), ``"cosets"`` (for each unknown coset, the
+        number of residues left, ``0`` if it is excluded) and
+        ``"survivors"`` (for each coset with at most `20` residues left for
+        each torsion index `t`, the triples ``(t, residues, L)``, where the
+        residues are taken modulo the lattice with the rows ``L``).
         """
         r, nt = len(gens), len(tor.points)
         unknown = [rec for rec in base["cosets"] if rec["status"] == "unknown"]
@@ -2509,6 +2593,10 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
                 conditions.append(self._padic_classes(res, tor, recs))
         used = set(int(res["p"]) for res in good)
         parallel = self.ncpu > 1
+        if cache is not None and cache.get("used") == used:
+            pool = cache["pool"]
+        else:
+            pool = None
 
         def make(ell):
             c = self._sieve_prime(W, g3, F, gens, tor, ell)
@@ -2518,15 +2606,19 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
             return {key: c[key] for key in ("p", "M", "Omega", "torsion", "size")}
 
         # the first 60 primes that _sieve_prime accepts, set up in batches
-        pool, pos = [], 0
-        candidates = [ell for ell in prime_range(3, 2000) if ell not in used]
-        while len(pool) < 60 and pos < len(candidates):
-            size = 60 - len(pool)
-            if parallel:
-                size = max(size + 8, 4 * self.ncpu)
-            batch, pos = candidates[pos:pos + size], pos + size
-            pool += [c for c in _parallel_map(make, batch, self.ncpu) if c is not None]
-        conditions += pool[:60]
+        if pool is None:
+            pool, pos = [], 0
+            candidates = [ell for ell in prime_range(3, 2000) if ell not in used]
+            while len(pool) < 60 and pos < len(candidates):
+                size = 60 - len(pool)
+                if parallel:
+                    size = max(size + 8, 4 * self.ncpu)
+                batch, pos = candidates[pos:pos + size], pos + size
+                pool += [c for c in _parallel_map(make, batch, self.ncpu) if c is not None]
+            pool = pool[:60]
+            if cache is not None:
+                cache.update(used=used, pool=pool)
+        conditions += pool
 
         # The primes are added greedily; if residues are left, more primes
         # are added and the sieve is run again on the cosets that are left.
@@ -2577,9 +2669,9 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
 
         def sieve(rec):
             first = self._padic_classes(base, tor, [rec], negatives=False)["allowed"]
-            left = 0
+            left, survivors = 0, []
             for t in range(nt):
-                residues = set(first[t])
+                residues, lattice = set(first[t]), start
                 for c, S, _ in chain:
                     if not residues or len(residues) > cap:
                         break
@@ -2591,11 +2683,21 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
                             l = S.solve([x - y for x, y in zip(tg, Mw)])
                             if l is not None:
                                 new.add(_reduce_mod([x + y for x, y in zip(w, l)], S.kernel))
-                    residues = new
+                    residues, lattice = new, S.kernel
                 left += len(residues)
-            return left
+                if 0 < len(residues) <= 20:
+                    survivors.append((t, sorted(residues), lattice))
+            return left, survivors
 
-        left = {}
+        left, survivors = {}, {}
+
+        def output():
+            return {"success": not any(left.values()),
+                    "primes": [int(c["p"]) for c, _, _ in chain],
+                    "cosets": [(rec["coset"], left[rec["coset"]]) for rec in unknown],
+                    "survivors": [(rec["coset"], survivors[rec["coset"]]) for rec in unknown
+                                  if left[rec["coset"]]]}
+
         for target in (1e-4, 1e-12, 1e-30):
             length = len(chain)
             extend(target)
@@ -2603,12 +2705,40 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
             if left and len(chain) == length:
                 break
             self._print("    sieve primes: %s" % [int(c["p"]) for c, _, _ in chain])
-            for rec, n in zip(todo, _parallel_map(sieve, todo, self.ncpu)):
-                left[rec["coset"]] = n
-            if not any(left.values()):
+            for rec, (n, surv) in zip(todo, _parallel_map(sieve, todo, self.ncpu)):
+                left[rec["coset"]], survivors[rec["coset"]] = n, surv
+            if not any(left.values()) or (stop is not None and stop(output())):
                 break
-        return {"success": not any(left.values()), "primes": [int(c["p"]) for c, _, _ in chain],
-                "cosets": [(rec["coset"], left[rec["coset"]]) for rec in unknown]}
+        return output()
+
+    def _points_from_residues(self, W, g3, gens, tor, sieve, bound):
+        r"""
+        Return the solutions `(t, a, u)` among the residues that the
+        Mordell-Weil sieve ``sieve`` (an output of :meth:`_mordell_weil_sieve`)
+        leaves.
+
+        A residue `w` modulo a lattice `L` stands for the points `R = T_t +
+        \sum_i a_i P_i` with `a \equiv w \pmod{L}`. The lattice `L` has a huge
+        index, so `w + L` contains at most one short vector `a`; it is found
+        with :func:`_short_representative`. If `\max_i |a_i| \le` ``bound``
+        and `u(R) \in \QQ \cup \{\infty\}`, then `R` is a solution that the
+        search of small points did not find (it was outside the search box).
+        """
+        sols = []
+        for _, survivors in sieve["survivors"]:
+            for t, residues, lattice in survivors:
+                for w in residues:
+                    a = _short_representative(w, lattice)
+                    if max(abs(c) for c in a) > bound:
+                        continue
+                    R = tor.points[t]
+                    for c, P in zip(a, gens):
+                        R += c * P
+                    if R.is_zero():
+                        sols.append((t, a, Infinity))
+                    elif R[0] / g3 in QQ:
+                        sols.append((t, a, QQ(R[0] / g3)))
+        return sols
 
     def _bruin_chabauty(self, W, g3, F, gens, torsion):
         r"""
@@ -2629,10 +2759,16 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
            the fewest unknown zeros.
         4. Exclude the unknown zeros with the Mordell-Weil sieve (see
            :meth:`_mordell_weil_sieve`).
+        5. If residues are left, look for a solution among them (see
+           :meth:`_points_from_residues`). A solution outside the search box
+           shows up in this way; it becomes a known solution, and the steps
+           2-4 are done again. If there is no such solution, try the other
+           good primes as base prime.
 
         OUTPUT: a triple ``(success, u_values, info)``; ``info`` is a
         dictionary with the keys ``"attempts"`` (the analyses of the primes),
-        ``"base"`` (the base prime), ``"sieve"`` and ``"reason"``.
+        ``"base"`` (the base prime), ``"sieve"``, ``"found"`` (the solutions
+        found among the residues of the sieve) and ``"reason"``.
 
         EXAMPLES:
 
@@ -2652,20 +2788,28 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
             (True, [+Infinity, 0], 5)
             sage: [n for S, n in info["sieve"]["cosets"]]        # long time
             [0, 0]
+
+        With ``search_bound=1`` the search misses the solutions `\pm 2P` of an
+        auxiliary curve of rank `1`. The sieve cannot rule out their coset,
+        and its residues give the solution `2P`::
+
+            sage: C = EllipticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), search_bound=1)
+            sage: F = C.factors()[0]
+            sage: W, g3 = C._auxiliary_curve(C.classes()[0]["representative"], F)
+            sage: mw = C._mordell_weil(W, (0, 0), C._known_points_on(W, g3))
+            sage: ok, u_values, info = C._bruin_chabauty(W, g3, F, mw["gens"], mw["torsion"])  # long time
+            sage: ok, u_values, info["found"]                    # long time
+            (True, [+Infinity, 0, 1/4], [(0, (2,), 1/4)])
         """
         tor = _TorsionGroup(torsion)
         r, d = len(gens), F["degree"]
         bound = self.search_bound if r == 1 else max(2, self.search_bound // 2)
         known = self._known_points_by_coordinates(W, g3, gens, tor, bound)
-        u_values = _unique([u for _, _, u in known])
-        info = {"attempts": [], "base": None, "sieve": None, "reason": None}
+        info = {"attempts": [], "base": None, "sieve": None, "reason": None, "found": []}
         if self.primes is not None:
             candidates = list(self.primes)
         else:
             candidates = [p for p in prime_range(3, 1000) if p**d <= 10**6]
-
-        def enough():
-            return self.primes is None and (len(good) >= 3 or len(info["attempts"]) >= 10)
 
         def at_prime(p):
             # one process for each prime, so its cosets are done in this process
@@ -2675,51 +2819,99 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
             finally:
                 self.ncpu = saved
 
-        # With ncpu > 1, a batch of primes (that satisfy (2.13)) is done in
-        # parallel. The batch has no more primes than can still be used, and
-        # the results are read in order, so the same primes are used as in a
-        # computation with one process.
-        good, pos = [], 0
-        while pos < len(candidates) and not enough():
-            size = self.ncpu
-            if self.primes is None:
-                size = min(size, 3 - len(good), 10 - len(info["attempts"]))
-            batch = []
-            while pos < len(candidates) and len(batch) < size:
-                p, pos = candidates[pos], pos + 1
-                if self.ncpu == 1 or self._local_model(W, g3, F, p) is not None:
-                    batch.append(p)
-            if len(batch) == 1:
-                results = [self._cosets_at_prime(W, g3, F, gens, tor, batch[0], known)]
-            else:
-                results = _parallel_map(at_prime, batch, self.ncpu)
-            for p, res in zip(batch, results):
-                if res is None or enough():
-                    continue
-                info["attempts"].append(res)
-                count = {}
-                for rec in res["cosets"]:
-                    count[rec["status"]] = count.get(rec["status"], 0) + 1
-                self._print("    p = %s: %s" % (p, ", ".join("%s %s" % (v, k)
-                                                          for k, v in sorted(count.items()))))
-                if res["success"]:
-                    good.append(res)
-        if not good:
-            info["reason"] = "Lemma 4.1 failed at every prime that was tried"
+        def good_primes():
+            # With ncpu > 1, a batch of primes (that satisfy (2.13)) is done in
+            # parallel. The batch has no more primes than can still be used,
+            # and the results are read in order, so the same primes are used
+            # as in a computation with one process.
+            attempts, good, pos = [], [], 0
+
+            def enough():
+                return self.primes is None and (len(good) >= 3 or len(attempts) >= 10)
+
+            while pos < len(candidates) and not enough():
+                size = self.ncpu
+                if self.primes is None:
+                    size = min(size, 3 - len(good), 10 - len(attempts))
+                batch = []
+                while pos < len(candidates) and len(batch) < size:
+                    p, pos = candidates[pos], pos + 1
+                    if self.ncpu == 1 or self._local_model(W, g3, F, p) is not None:
+                        batch.append(p)
+                if len(batch) == 1:
+                    results = [self._cosets_at_prime(W, g3, F, gens, tor, batch[0], known)]
+                else:
+                    results = _parallel_map(at_prime, batch, self.ncpu)
+                for p, res in zip(batch, results):
+                    if res is None or enough():
+                        continue
+                    attempts.append(res)
+                    count = {}
+                    for rec in res["cosets"]:
+                        count[rec["status"]] = count.get(rec["status"], 0) + 1
+                    self._print("    p = %s: %s" % (p, ", ".join("%s %s" % (v, k)
+                                                              for k, v in sorted(count.items()))))
+                    if res["success"]:
+                        good.append(res)
+            return attempts, good
+
+        def unknown(res):
+            return sum(rec["status"] == "unknown" for rec in res["cosets"])
+
+        cache = {}                       # the auxiliary primes, kept for the retries
+        check = 10 * max(bound, 2)       # the size of the solutions sought among residues
+        for _ in range(5):
+            u_values = _unique([u for _, _, u in known])
+            info["attempts"], good = good_primes()
+            if not good:
+                info["reason"] = "Lemma 4.1 failed at every prime that was tried"
+                return False, None, info
+            order = sorted(good, key=lambda res: (unknown(res), res["p"]))
+            info["base"] = order[0]["p"]
+            if not unknown(order[0]):
+                return True, u_values, info
+            # Retry 1: a coset with residues left may contain a solution that
+            # is outside the search box; the residues say where it must be.
+            seen = set((t, a) for t, a, _ in known)
+
+            def new_solutions(sv):
+                return [sol for sol in self._points_from_residues(W, g3, gens, tor, sv, check)
+                        if (sol[0], sol[1]) not in seen]
+
+            sv = self._mordell_weil_sieve(W, g3, F, gens, tor, order[0], good, cache,
+                                          stop=lambda sv: bool(new_solutions(sv)))
+            info["sieve"] = sv
+            if sv["success"]:
+                return True, u_values, info
+            new = new_solutions(sv)
+            if not new:
+                break
+            for t, a, u in new:
+                for sol in ((t, a, u), (tor.neg[t], tuple(-c for c in a), u)):
+                    if (sol[0], sol[1]) not in seen:
+                        known.append(sol)
+                        seen.add((sol[0], sol[1]))
+            info["found"] += new
+            self._print("    the residues of the sieve contain the solutions %s outside the "
+                        "search box; starting again" % [(t, a) for t, a, _ in new])
+        else:
+            info["reason"] = "the sieve kept finding new solutions"
             return False, None, info
-        base = min(good, key=lambda res: (sum(rec["status"] == "unknown" for rec in res["cosets"]),
-                                          res["p"]))
-        info["base"] = base["p"]
-        if all(rec["status"] != "unknown" for rec in base["cosets"]):
-            return True, u_values, info
-        sv = self._mordell_weil_sieve(W, g3, F, gens, tor, base, good)
-        info["sieve"] = sv
-        if sv["success"]:
-            return True, u_values, info
-        info["reason"] = ("the Mordell-Weil sieve (base prime %s, primes %s) left %s"
-                          % (base["p"], sv["primes"],
+        # Retry 2: another good prime as base. The sieve then starts from
+        # other p-adic classes, so the auxiliary primes are chosen differently.
+        for res in order[1:]:
+            self._print("    trying p = %s as base prime" % res["p"])
+            other = self._mordell_weil_sieve(W, g3, F, gens, tor, res, good, cache)
+            if other["success"]:
+                info["base"], info["sieve"] = res["p"], other
+                return True, u_values, info
+        info["reason"] = ("the Mordell-Weil sieve (base prime %s, primes %s) left %s; the "
+                          "residues contain no solution with |a_i| <= %s, and the other good "
+                          "primes %s as base did not help"
+                          % (order[0]["p"], sv["primes"],
                              ", ".join("%s residues in the coset %s" % (n, S)
-                                       for S, n in sv["cosets"] if n)))
+                                       for S, n in sv["cosets"] if n),
+                             check, [int(res["p"]) for res in order[1:]]))
         return False, None, info
 
     # ------------------------------------------------------------------
@@ -2739,6 +2931,7 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
                 status.append("pruned")
                 continue
             reasons = []
+            failures = []           # the curves whose Mordell-Weil group is unknown
             resolved = False
             for fi, F in enumerate(factors):
                 W, g3 = self._auxiliary_curve(R, F)
@@ -2747,7 +2940,12 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
                 mw = self._mordell_weil(W, (ci, fi), self._known_points_on(W, g3))
                 where = "factor %s (degree %s)" % (F["polynomial"], d)
                 if not mw["certified"]:
-                    reasons.append("%s: %s" % (where, mw["info"]))
+                    if mw.get("lower") is not None and mw["lower"] >= d:
+                        reasons.append("%s: the rank is at least %s, not smaller than the "
+                                       "degree" % (where, mw["lower"]))
+                    else:
+                        reasons.append("%s: %s" % (where, mw["info"]))
+                        failures.append(((ci, fi), W, mw))
                     continue
                 r = mw["rank"]
                 self._print("    rank %s" % r)
@@ -2782,6 +2980,8 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
                     break
                 reasons.append("%s: rank %s, %s" % (where, r, info["reason"]))
             status.append("resolved" if resolved else "unresolved")
+            if not resolved and failures:
+                raise self._mordell_weil_error(R, failures)
             if not resolved:
                 unresolved.append({"quotient": self.quotient, "class": R,
                                    "reasons": reasons})
@@ -2794,6 +2994,36 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
                                           and not any(_same_point(P, Q) for Q in points)):
                 raise RuntimeError("the rational point %s was not found: this is a bug" % (P,))
         return self._finalize(points + self.search_points()), unresolved
+
+    def _mordell_weil_error(self, R, failures):
+        r"""
+        Return the :class:`MordellWeilError` for the class of ``R``, whose
+        auxiliary curves in ``failures`` (triples ``(key, W, mw)``) have a
+        Mordell-Weil group that could not be computed.
+        """
+        q = self.quotient
+        lines = ["cannot compute the Mordell-Weil group of an auxiliary curve, so the "
+                 "class of %s in %s(Q)/2%s(Q) cannot be handled." % (R, q, q)]
+        for key, W, mw in failures:
+            if mw.get("upper") is not None:
+                what = ("Simon's 2-descent only shows %s <= rank W(K) <= %s"
+                        % (mw["lower"], mw["upper"]))
+            else:
+                what = mw["info"]
+            lines += ["The class gives the curve (key %s)" % (key,), "    W: %s." % W,
+                      "%s, but elliptic curve Chabauty needs generators of W(K)." % what]
+        keys = ", ".join("%s: [...]" % (key,) for key, _, _ in failures)
+        lines += ["Either W(K) has points that the 2-descent did not find, or the upper "
+                  "bound is too big (a nontrivial Tate-Shafarevich group can cause this).",
+                  "What you can do:",
+                  " - give generators of W(K), if you know them, with generators={%s} "
+                  "(see auxiliary_curves());" % keys,
+                  ' - try quotient="%s";' % ("E2" if q == "E1" else "E1")]
+        if self.ranks() == (1, 1):
+            lines.append(' - use method="quadratic_chabauty": here rank E1(Q) = rank E2(Q) = 1.')
+        key, W, mw = failures[0]
+        bounds = (mw["lower"], mw["upper"]) if mw.get("upper") is not None else None
+        return MordellWeilError("\n".join(lines), curve=W, field=W.base_ring(), bounds=bounds)
 
     def solve(self):
         r"""
@@ -2808,12 +3038,29 @@ class EllipticChabautyBielliptic(ChabautyBielliptic):
         Otherwise ``points`` contains the rational points of the resolved
         classes and those found by :meth:`search_points`.
 
+        If a class needs an auxiliary curve whose Mordell-Weil group cannot be
+        computed, a :class:`MordellWeilError` is raised; its message explains
+        the case and what can be done.
+
         EXAMPLES::
 
             sage: R.<x> = QQ[]
             sage: C = EllipticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), up_to_auto=True)
             sage: C.solve()    # long time
             ([(-1/2 : -9/8 : 1), (0 : -1 : 1), (1 : -1 : 0)], [])
+
+        Here Simon's 2-descent finds one point of infinite order on an auxiliary
+        curve over a cubic field, but it only shows that the rank is `1` or
+        `2`::
+
+            sage: C = EllipticChabautyBielliptic(HyperellipticCurve(x^6 - 2*x^4 + 3*x^2 + 1))
+            sage: try:
+            ....:     C.solve()
+            ....: except MordellWeilError as err:
+            ....:     print(err.bounds)
+            ....:     print(str(err).splitlines()[0])
+            (1, 2)
+            cannot compute the Mordell-Weil group of an auxiliary curve, so the class of (0 : 1 : 0) in E1(Q)/2E1(Q) cannot be handled.
         """
         return ChabautyBielliptic.solve(self)
 
@@ -2852,7 +3099,11 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
     - ``H`` -- a hyperelliptic curve `y^2 = a_6 x^6 + a_4 x^4 + a_2 x^2 + a_0`
       over `\QQ`, with `a_i \in \ZZ`
     - ``p`` -- a prime `p \ge 5` of good ordinary reduction for `E_1` and `E_2`,
-      or ``None`` (default) for the smallest such prime
+      a list of such primes, or ``None`` (default) for the three smallest such
+      primes, as in [BP2024]_, Section 4.1. Quadratic Chabauty runs at the
+      first prime, which is the attribute ``p``; :meth:`solve` uses the other
+      primes only when the Mordell--Weil sieve leaves points (see
+      :meth:`solve`)
     - ``prec`` -- integer (default: ``20``); the `p`-adic working precision, at
       least `4`. With a small precision, :meth:`solve` usually stops with an
       error, or leaves more points in the second list; a precision of about
@@ -2860,6 +3111,7 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
       points, because they are checked exactly.
     - ``Omega`` -- list or ``None`` (default); the set `\Omega` (for the
       minimal models). If ``None``, a finite set containing it is computed.
+      If ``Omega`` is given, only one prime `p` is used.
     - ``potential_good_primes`` -- boolean (default: ``True``); if ``True`` and
       `X` has potential good reduction at `q`, use one value at `q`
       ([BP2024]_, Proposition 2.6). This value comes from a point of
@@ -2870,7 +3122,8 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
     - ``up_to_auto``, ``verbose`` -- see :class:`ChabautyBielliptic`
     - ``sieve`` -- boolean (default: ``True``); if ``True``, :meth:`solve` uses
       the Mordell--Weil sieve (see :meth:`mordell_weil_sieve`) to rule out the
-      `p`-adic points that are not recognised as rational points
+      `p`-adic points that are not recognised as rational points, and then
+      the other primes of ``p``. If ``False``, only the first prime is used
     - ``sieve_bound`` -- integer (default: ``2000``); the sieve uses the primes
       `v \le` ``sieve_bound`` of good reduction as auxiliary primes
 
@@ -2925,14 +3178,14 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         ([(-2 : -14 : 1), (-2 : 14 : 1), (0 : -2 : 1), (0 : 2 : 1), (2 : -14 : 1), (2 : 14 : 1)],
          [])
 
-    A curve where `E_2` is not minimal at `3`. Quadratic Chabauty leaves 644
-    points of `X(\QQ_{11})` up to the automorphisms. The sieve rules out all
-    but three of them. These three are `11`-adically very close to rational
-    points, so the sieve cannot rule them out (see
+    A curve where `E_2` is not minimal at `3`. At `p = 11`, quadratic
+    Chabauty leaves 644 points of `X(\QQ_{11})` up to the automorphisms. The
+    sieve rules out all but three of them. These three are `11`-adically
+    very close to rational points, so the sieve cannot rule them out (see
     :meth:`mordell_weil_sieve`)::
 
         sage: H = HyperellipticCurve(x^6 + 6*x^4 - 18*x^2 + 81)
-        sage: C = QuadraticChabautyBielliptic(H, prec=15, up_to_auto=True)
+        sage: C = QuadraticChabautyBielliptic(H, p=11, prec=15, up_to_auto=True)
         sage: rational_points, other_points = C.solve()    # long time
         sage: rational_points                               # long time
         [(-9/2 : -819/8 : 1), (-2 : -13 : 1), (0 : -9 : 1), (1 : -1 : 0)]
@@ -2940,6 +3193,19 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         (126, 3)
         sage: [max((P[0] - a).valuation() for a in (2, 9/2, -9/2)) for P in other_points]   # long time
         [3, 3, 3]
+
+    With the default ``p=None``, the primes are `11, 17, 23`. The sieve at
+    `p = 17` leaves 9 points up to the automorphisms, but none of them has a
+    common label with one of the three points left at `p = 11` (see
+    :meth:`solve`). So these four orbits are all the rational points::
+
+        sage: C = QuadraticChabautyBielliptic(H, prec=15, up_to_auto=True)
+        sage: C.primes
+        [11, 17, 23]
+        sage: C.solve()                                     # long time
+        ([(-9/2 : -819/8 : 1), (-2 : -13 : 1), (0 : -9 : 1), (1 : -1 : 0)], [])
+        sage: C.primes_used                                 # long time
+        [11, 17]
 
     A precision below `4` is refused. The set `\Omega` can be given by hand; if
     it is too small, a rational point is missing, and the code notices this::
@@ -2970,39 +3236,61 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         self.omega_info = bool(omega_info)
         self.sieve = bool(sieve)
         self.sieve_bound = ZZ(sieve_bound)
-        self._sieve_data = None
         self._Omega_input = None if Omega is None else list(Omega)
         if p is None:
-            p = self._choose_prime()
-        p = ZZ(p)
-        if not p.is_prime() or p < 5:
-            raise ValueError("p must be a prime number >= 5")
-        if not (self.E1.has_good_reduction(p) and self.E2.has_good_reduction(p)):
-            raise ValueError("E1 and E2 must have good reduction at p = %s" % p)
-        if not (self.E1.is_ordinary(p) and self.E2.is_ordinary(p)):
-            raise ValueError("E1 and E2 must be ordinary at p = %s" % p)
+            primes = self._choose_primes(1 if Omega is not None else self._number_of_primes)
+        elif isinstance(p, (list, tuple)):
+            primes = [ZZ(q) for q in p]
+        else:
+            primes = [ZZ(p)]
+        if not primes or len(set(primes)) < len(primes):
+            raise ValueError("the primes p must be distinct, and at least one is needed")
+        if Omega is not None and len(primes) > 1:
+            raise ValueError("Omega can be given only for one prime p")
+        for q in primes:
+            if not q.is_prime() or q < 5:
+                raise ValueError("p must be a prime number >= 5")
+            if not (self.E1.has_good_reduction(q) and self.E2.has_good_reduction(q)):
+                raise ValueError("E1 and E2 must have good reduction at p = %s" % q)
+            if not (self.E1.is_ordinary(q) and self.E2.is_ordinary(q)):
+                raise ValueError("E1 and E2 must be ordinary at p = %s" % q)
+        self.primes = primes
+        self.primes_used = []
+        self._siblings = {}
+        p = primes[0]
         self.p = p
         self.Qp = Qp(p, self.prec)
         self.Fp = GF(p)
         self.Hp = H.change_ring(self.Fp)
         self.HQp = H.change_ring(self.Qp)
 
-    def _choose_prime(self):
+    # the number of primes p that solve() may use when p is not given; as in
+    # [BP2024]_, Section 4.1
+    _number_of_primes = 3
+
+    def _choose_primes(self, n):
         r"""
-        Return the smallest prime `p \ge 5` of good ordinary reduction for `E_1`
-        and `E_2`.
+        Return the ``n`` smallest primes `p \ge 5` of good ordinary reduction
+        for `E_1` and `E_2`.
 
         EXAMPLES::
 
             sage: R.<x> = QQ[]
             sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 - 2*x^4 - 7*x^2 + 4))
-            sage: C.p
-            7
+            sage: C.p, C.primes
+            (7, [7, 11, 13])
+            sage: C._choose_primes(5)
+            [7, 11, 13, 17, 19]
         """
+        primes = []
         for p in prime_range(5, 10**4):
             if all(E.has_good_reduction(p) and E.is_ordinary(p) for E in (self.E1, self.E2)):
-                return p
-        raise ValueError("no suitable prime p < 10^4")
+                primes.append(p)
+                if len(primes) == n:
+                    break
+        if not primes:
+            raise ValueError("no suitable prime p < 10^4")
+        return primes
 
     # ------------------------------------------------------------------
     # Small helpers
@@ -3255,9 +3543,10 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
 
     def _local_height_minimal(self, i, pt, q):
         r"""
-        Return the local height at `q` of the point ``pt`` `= (X, Y)` of `E_i`,
-        computed on the minimal model of `E_i`. The coordinates are rational
-        numbers or elements of `\QQ_q`.
+        Return the rational number `r` such that `r \log q` is the local height
+        at `q` of the point ``pt`` `= (X, Y)` of `E_i`, computed on the minimal
+        model of `E_i`. The coordinates are rational numbers or elements of
+        `\QQ_q`.
         """
         Em = self.E1m if i == 1 else self.E2m
         u, r, s, t = (self._iso1 if i == 1 else self._iso2).tuple()
@@ -3279,18 +3568,34 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
             rr = -2 * QQ(B) / 3
         else:
             rr = -QQ(C) / 4
-        return QQ(rr) * self.Qp(q).log()
+        return QQ(rr)
 
     @staticmethod
-    def _local_heights_at_bad_primes(E, Enonmin, K):
+    def _local_heights_at_bad_primes(E, Enonmin):
         r"""
         Return the primes `q` at which the local heights on `q`-integral points
         of ``Enonmin`` can be nonzero, and the sets `W_q` of their values
         ([Bia2020]_, Lemma 6.4), computed on the minimal model ``E``.
 
-        OUTPUT: a pair ``(L, W)``; ``W[i]`` is the set of values of the local
-        height at ``L[i]``, on the minimal model, of the points of ``Enonmin``
-        with `q`-integral coordinates.
+        Every value is a rational multiple `r \log q` of `\log q`; the sets
+        contain the rational numbers `r`, which do not depend on `p`.
+
+        OUTPUT: a pair ``(L, W)``; ``W[i]`` is the set of the numbers `r` such
+        that `r \log q`, `q =` ``L[i]``, is the local height at `q`, on the
+        minimal model, of a point of ``Enonmin`` with `q`-integral coordinates.
+
+        EXAMPLES:
+
+        For `y^2 = x^6 + 6x^4 - 18x^2 + 81`, the model `E_2` is not minimal at
+        `3`; this gives the value `2 \log 3` at `q = 3`::
+
+            sage: R.<x> = QQ[]
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + 6*x^4 - 18*x^2 + 81))
+            sage: E1m, E2m = C.E1.minimal_model(), C.E2.minimal_model()
+            sage: C._local_heights_at_bad_primes(E1m, C.E1)
+            ([2, 3, 13], [[0, -1/2], [0, -1], [0, -1/2]])
+            sage: C._local_heights_at_bad_primes(E2m, C.E2)
+            ([2, 3, 13], [[0, -1/2], [0, -2/3, 2], [0, -1/2]])
         """
         bad_primes = E.base_ring()(E.discriminant()).support()
         delta = Enonmin.discriminant() / E.discriminant()
@@ -3300,7 +3605,7 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
             if E.tamagawa_number(q) == 1:
                 continue
             bad_primes_new.append(q)
-            logq = K(q).log()
+            logq = QQ(1)
             ks = E.kodaira_symbol(q)
             if E.has_additive_reduction(q):
                 if ks == KodairaSymbol(3):  # III
@@ -3336,17 +3641,17 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
             q = bad_primes_new[j]
             if q == 2 and E.has_split_multiplicative_reduction(q):
                 continue
-            W[j] = [0] + W[j]
+            W[j] = [QQ(0)] + W[j]
             if delta.valuation(q) > 0:
-                W[j] = _unique(W[j] + [2 * k * K(q).log()
+                W[j] = _unique(W[j] + [QQ(2 * k)
                                        for k in range(1, ZZ(delta.valuation(q) / 12) + 1)])
 
         for q in [fq for fq, _ in delta.factor()]:
             if q not in bad_primes_new:
                 if (q == 2 and E.Np(2) == 1) or (q == 3 and E.Np(3) == 1):
-                    W.append([2 * k * K(q).log() for k in range(1, ZZ(delta.valuation(q) / 12) + 1)])
+                    W.append([QQ(2 * k) for k in range(1, ZZ(delta.valuation(q) / 12) + 1)])
                 else:
-                    W.append([2 * k * K(q).log() for k in range(0, ZZ(delta.valuation(q) / 12) + 1)])
+                    W.append([QQ(2 * k) for k in range(0, ZZ(delta.valuation(q) / 12) + 1)])
                 bad_primes_new.append(q)
         return bad_primes_new, W
 
@@ -3387,23 +3692,23 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
 
     def _w_q(self, zq, q):
         r"""
-        Return `w_q(z_q)` of [BP2024]_, Proposition 2.6, for the point ``zq`` of
-        `X(\QQ_q)`, shifted to the minimal models.
+        Return the rational number `r` such that `w_q(z_q) = r \log q`, where
+        `w_q(z_q)` is the value of [BP2024]_, Proposition 2.6, for the point
+        ``zq`` of `X(\QQ_q)`, shifted to the minimal models.
         """
-        logq = self.Qp(q).log()
         d1 = QQ(self.delta1.valuation(q)) / 6
         d2 = QQ(self.delta2.valuation(q)) / 6
         v0, v6 = self.a0.valuation(q), self.a6.valuation(q)
         if zq[0] == "infinity":
             l2 = self._local_height_minimal(2, (0, self.a0 * zq[1]), q)
-            return l2 + (v6 - d1) * logq
+            return l2 + v6 - d1
         x, y = zq
         if x == 0:
             l1 = self._local_height_minimal(1, (0, self.a6 * y), q)
-            return -l1 + (d2 - v0) * logq
+            return -l1 + d2 - v0
         l1 = self._local_height_minimal(1, (self.a6 * x**2, self.a6 * y), q)
         l2 = self._local_height_minimal(2, (self.a0 / x**2, self.a0 * y / x**3), q)
-        return -l1 + l2 - 2 * QQ(x).valuation(q) * logq
+        return -l1 + l2 - 2 * QQ(x).valuation(q)
 
     def _compute_omega(self):
         r"""
@@ -3420,15 +3725,39 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         where `W_q^{E_i}` are the local heights on the minimal model of the points
         with `q`-integral coordinates on `E_i`. The terms with `\delta_i` come
         from the change to minimal models.
+
+        Every element of `\Omega_q` is `r_q \log q` with `r_q \in \QQ`, so every
+        `\omega \in \Omega` is `\sum_q r_q \log q`. The tuple of the pairs
+        `(q, r_q)` is the *label* of `\omega`; it does not depend on `p`. If
+        `z \in X(\QQ)`, then `\rho(z) = \sum_q r_q \log q` for the same numbers
+        `r_q` at every prime `p` ([BP2024]_, Section 4.2). So
+        :meth:`solve` combines two primes only for points with a common label.
+        The labels of ``self.Omega[i]`` are in ``self.Omega_labels[i]`` (a set,
+        since two labels may give the same element of `\QQ_p`).
+
+        EXAMPLES:
+
+        For `y^2 = x^6 + x^2 + 1` only `q = 2` matters, with
+        `r_2 \in \{0, -1/2\}`::
+
+            sage: R.<x> = QQ[]
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=5, prec=10)
+            sage: C._setup_models_and_heights()
+            sage: C._compute_omega()
+            sage: C.Omega_labels
+            [frozenset({((2, 0),)}), frozenset({((2, -1/2),)})]
+            sage: C.Omega == [0, -C.Qp(2).log() / 2]
+            True
         """
         Kp = self.Qp
         p, prec = self.p, self.prec
-        bad1, W1 = self._local_heights_at_bad_primes(self.E1m, self.E1, Kp)
-        bad2, W2 = self._local_heights_at_bad_primes(self.E2m, self.E2, Kp)
+        bad1, W1 = self._local_heights_at_bad_primes(self.E1m, self.E1)
+        bad2, W2 = self._local_heights_at_bad_primes(self.E2m, self.E2)
         bad3 = _unique(self.a0.prime_factors() + self.a6.prime_factors())
-        Wq_list = []
+        primes = _unique(bad1 + bad2 + bad3)
+        coefficients = []
         self.Omega_q = {}
-        for q in _unique(bad1 + bad2 + bad3):
+        for q in primes:
             values = None
             if self.potential_good_primes and self.has_potential_good_reduction(self.H, q):
                 zq = self._local_point(q)
@@ -3438,25 +3767,38 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
             if values is None:
                 WE1q = self._W_set(1, q, bad1, W1)
                 WE2q = self._W_set(2, q, bad2, W2)
-                logq = Kp(q).log()
                 d1 = QQ(self.delta1.valuation(q)) / 6
                 d2 = QQ(self.delta2.valuation(q)) / 6
                 v0, v6 = self.a0.valuation(q), self.a6.valuation(q)
                 evens = [2 * j for j in range(ceil(QQ(-v6) / 2), floor(QQ(v0) / 2) + 1)]
-                values = ([-w1 + (d2 - v0) * logq for w1 in WE1q]
-                          + [-w1 + w2 - n * logq
-                             for w1, w2, n in itertools.product(WE1q, WE2q, evens)]
-                          + [w2 + (v6 - d1) * logq for w2 in WE2q])
+                values = ([-w1 + d2 - v0 for w1 in WE1q]
+                          + [-w1 + w2 - n for w1, w2, n in itertools.product(WE1q, WE2q, evens)]
+                          + [w2 + v6 - d1 for w2 in WE2q])
                 self._print("q = %s: %s values" % (q, len(_unique(values))))
-            self.Omega_q[q] = _unique([Kp(w) + O(p**prec) for w in values])
-            Wq_list.append(self.Omega_q[q])
-        self.Omega = _unique([Kp(sum(c)) + O(p**prec) for c in itertools.product(*Wq_list)])
+            values = _unique([QQ(r) for r in values])
+            coefficients.append(values)
+            self.Omega_q[q] = _unique([r * Kp(q).log() + O(p**prec) for r in values])
+        logs = [Kp(q).log() for q in primes]
+        Omega, labels = [], []
+        for rs in itertools.product(*coefficients):
+            w = Kp(sum(r * lq for r, lq in zip(rs, logs))) + O(p**prec)
+            label = tuple(sorted(zip(primes, rs)))
+            for j, w0 in enumerate(Omega):
+                if w == w0:
+                    labels[j].add(label)
+                    break
+            else:
+                Omega.append(w)
+                labels.append({label})
+        self.Omega = Omega
+        self.Omega_labels = [frozenset(s) for s in labels]
         self._print("number of elements in Omega:", len(self.Omega))
 
     def _W_set(self, i, q, bad, W):
         r"""
         Return the set `W_q^{E_i}` of local heights (on the minimal model) of the
-        points of `E_i` with `q`-integral coordinates.
+        points of `E_i` with `q`-integral coordinates, as the rational numbers
+        `r` of the heights `r \log q` (see :meth:`_local_heights_at_bad_primes`).
         """
         if q in bad:
             return W[bad.index(q)]
@@ -4077,77 +4419,70 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
 
     def _sieve_setup(self):
         r"""
-        Return the data of the Mordell--Weil sieve that do not depend on the
-        points: the torsion points of `E_1(\QQ)` and `E_2(\QQ)`, the data at the
-        auxiliary primes and at `p` (see :meth:`_sieve_record`), and the primes
-        `q` by which the sieve multiplies its modulus.
+        Return the data of the Mordell--Weil sieve that depend neither on the
+        points nor on `p`: `E_1` and `E_2` as `y^2 = x^3 + c_0 x^2 + c_1 x + c_2`,
+        the generators `P_1`, `P_2`, the torsion points of `E_1(\QQ)` and
+        `E_2(\QQ)`, and the records of the auxiliary primes `v \le`
+        ``sieve_bound`` of good reduction for `X`, `E_1` and `E_2` (see
+        :meth:`_sieve_record`).
+
+        The instances for the other primes `p` (see :meth:`_at_prime`) share
+        these data, so the conditions at a prime `v` are computed only once.
         """
-        if self._sieve_data is not None:
-            return self._sieve_data
-        if not hasattr(self, "LogP1"):
-            self._setup_models_and_heights()
-            self._setup_alphas()
-        p = self.p
+        key = ("sieve", self.sieve_bound)
+        if key in self._cache:
+            return self._cache[key]
         a0, a2, a4, a6 = (int(a) for a in (self.a0, self.a2, self.a4, self.a6))
         data = {"a0": a0, "a2": a2, "a4": a4, "a6": a6,
                 # E_1 and E_2 as y^2 = x^3 + c_0 x^2 + c_1 x + c_2
                 "curves": ((a4, a2 * a6, a0 * a6**2), (a2, a0 * a4, a0**2 * a6)),
-                "gens": (self.P1, self.P2),
-                "torsion": (self._mordell_weil_over_Q(1)["torsion"],
-                            self._mordell_weil_over_Q(2)["torsion"])}
-        self._sieve_data = data
-        # the primes of bad reduction of X, E_1 or E_2
-        bad = (2 * self.a0 * self.a6 * self.f.discriminant()
-               * self.E1.discriminant() * self.E2.discriminant())
-        data["records"] = [self._sieve_record(v) for v in prime_range(3, self.sieve_bound + 1)
-                           if v != p and bad % v != 0]
-        data["p_record"] = None if bad % p == 0 else self._sieve_record(p, tables=True)
-        records = data["records"] + ([data["p_record"]] if data["p_record"] else [])
-        # the moduli q^j (q a prime, q != p) by which the sieve lifts: those
-        # that divide the prime-to-p part of the order of P_1 or P_2 modulo v,
-        # for some v
-        lifts = []
-        for qj in range(2, self._sieve_max_prime_power + 1):
-            qj = ZZ(qj)
-            if not qj.is_prime_power() or qj % p == 0:
-                continue
-            if any(e % qj == 0 for rec in records for e in rec["eprime"]):
-                lifts.append(int(qj.prime_divisors()[0]))
-        data["lifts"] = lifts
+                "gens": tuple(self._mordell_weil_over_Q(i)["gens"][0] for i in (1, 2)),
+                "torsion": tuple(self._mordell_weil_over_Q(i)["torsion"] for i in (1, 2)),
+                # the primes of bad reduction of X, E_1 or E_2 divide this number
+                "bad": ZZ(2 * self.a0 * self.a6 * self.f.discriminant()
+                          * self.E1.discriminant() * self.E2.discriminant()),
+                "records": {}, "extra": {}, "contexts": {}}
+        self._cache[key] = data
+        for v in prime_range(3, self.sieve_bound + 1):
+            if data["bad"] % v != 0:
+                data["records"][int(v)] = self._sieve_record(v)
         self._print("Mordell-Weil sieve: %s auxiliary primes v <= %s"
                     % (len(data["records"]), self.sieve_bound))
         return data
 
-    def _sieve_record(self, v, tables=False):
+    def _sieve_record(self, v):
         r"""
-        Return the data of the Mordell--Weil sieve at the prime ``v``, as a
-        dictionary: the orders ``e`` of `P_1` and `P_2` in `E_i(\GF{v})`, the
-        exponents ``alpha`` of their `p`-parts and their prime-to-`p` parts
-        ``eprime``.
-
-        The conditions at `v` (see :meth:`_sieve_index`) are computed only when
-        they are needed. With ``tables=True``, the record also contains the
-        tables of :meth:`_sieve_tables`.
+        Return the record of the Mordell--Weil sieve at the prime ``v``: a
+        dictionary with ``v``, the orders ``e`` `= (e_1, e_2)` of `P_1` and `P_2`
+        in `E_i(\GF{v})`, and room for the conditions at `v` (see
+        :meth:`_sieve_codes`), which are computed only when they are needed.
         """
-        data = self._sieve_data
+        data = self._sieve_setup()
         e = []
         for c, P in zip(data["curves"], data["gens"]):
             Pv = _reduce_point_mod(P, v)
             if Pv is None:
-                e.append(ZZ(1))
+                e.append(1)
             else:
                 E = pari.ellinit([0, c[0], 0, c[1], c[2]], v)
-                e.append(ZZ(pari.ellorder(E, list(Pv))))
-        alpha = tuple(int(ei.valuation(self.p)) for ei in e)
-        eprime = [ei // self.p**a for ei, a in zip(e, alpha)]
-        rec = {"v": int(v), "e": tuple(int(ei) for ei in e), "alpha": alpha,
-               "eprime": tuple(int(ei) for ei in eprime),
-               "eprime_factors": tuple({int(q): int(m) for q, m in ei.factor()}
-                                       for ei in eprime),
-               "index": None, "cache": {}}
-        if tables:
-            rec["tables"] = self._sieve_tables(rec)
-        return rec
+                e.append(int(pari.ellorder(E, list(Pv))))
+        return {"v": int(v), "e": tuple(e), "codes": None, "tables": None}
+
+    def _sieve_base_record(self, v):
+        r"""
+        Return the record of the prime ``v`` (see :meth:`_sieve_record`), also
+        if `v >` ``sieve_bound``, or ``None`` if `X`, `E_1` or `E_2` has bad
+        reduction at `v`.
+        """
+        data = self._sieve_setup()
+        v = int(v)
+        if v in data["records"]:
+            return data["records"][v]
+        if data["bad"] % v == 0:
+            return None
+        if v not in data["extra"]:
+            data["extra"][v] = self._sieve_record(v)
+        return data["extra"][v]
 
     def _sieve_tables(self, rec):
         r"""
@@ -4155,7 +4490,7 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         `E_i(\GF{v})` to `k`, for `0 \le k < e_i`.
         """
         v = rec["v"]
-        data = self._sieve_data
+        data = self._sieve_setup()
         tables = []
         for c, P, e in zip(data["curves"], data["gens"], rec["e"]):
             c = tuple(ci % v for ci in c)
@@ -4180,14 +4515,14 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
 
             sage: R.<x> = QQ[]
             sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=5)
-            sage: [rec["v"] for rec in C._sieve_setup()["records"][:5]]
-            [3, 7, 11, 13, 17]
-            sage: [len(C._sieve_X_points(v)) for v in (3, 7, 11, 13, 17)]
-            [6, 8, 16, 20, 24]
-            sage: [len(C.H.change_ring(GF(v)).points()) for v in (3, 7, 11, 13, 17)]
-            [6, 8, 16, 20, 24]
+            sage: sorted(C._sieve_setup()["records"])[:5]
+            [3, 5, 7, 11, 13]
+            sage: [len(C._sieve_X_points(v)) for v in (3, 5, 7, 11, 13)]
+            [6, 8, 8, 16, 20]
+            sage: [len(C.H.change_ring(GF(v)).points()) for v in (3, 5, 7, 11, 13)]
+            [6, 8, 8, 16, 20]
         """
-        data = self._sieve_data
+        data = self._sieve_setup()
         a0, a2, a4, a6 = (data[k] % v for k in ("a0", "a2", "a4", "a6"))
         sqrt = [None] * v
         for s in range((v + 1) // 2):
@@ -4211,7 +4546,8 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         Return `\phi_1(pt)` and `\phi_2(pt)` for a point ``pt`` of `X(\GF{v})`,
         written as in :meth:`_sieve_X_points`.
         """
-        a0, a6 = self._sieve_data["a0"], self._sieve_data["a6"]
+        data = self._sieve_setup()
+        a0, a6 = data["a0"], data["a6"]
         if pt[0] == "inf":
             return None, (0, a0 * pt[1] % v)
         x, y = pt
@@ -4222,10 +4558,10 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         ix2 = ix * ix % v
         return f1, (a0 * ix2 % v, a0 * y * ix2 * ix % v)
 
-    def _sieve_index(self, rec, points=None):
+    def _sieve_codes(self, rec, points=None):
         r"""
-        Return the conditions of the Mordell--Weil sieve at the prime `v` of
-        the record ``rec``.
+        Return the conditions of the Mordell--Weil sieve at the prime `v` of the
+        record ``rec`` (see :meth:`_sieve_record`).
 
         These conditions are the tuples `(i, j, d_1, d_2)` for which some point
         `x` of `X(\GF{v})` (or of ``points``) satisfies
@@ -4233,16 +4569,37 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
         with `0 \le d_k < e_k`. Here `T_{k,i}` is the `i`-th torsion point of
         `E_k(\QQ)`.
 
-        OUTPUT: a dictionary. The value at the key `(r_1, r_2)` is an array of
-        the integers `(t e_1 + d_1) e_2 + d_2`, `t = i n_2 + j`, for the tuples
-        with `d_k \equiv r_k \bmod p^{\alpha_k}`, where `n_2` is the number of
-        torsion points of `E_2(\QQ)`. (Integers take much less memory than
-        tuples.)
+        OUTPUT: a sorted array of the integers `(t e_1 + d_1) e_2 + d_2`,
+        `t = i n_2 + j`, where `n_2` is the number of torsion points of
+        `E_2(\QQ)`. (Integers take much less memory than tuples.) The array for
+        all the points of `X(\GF{v})` is kept in the record.
+
+        EXAMPLES:
+
+        For `y^2 = x^6 + x^2 + 1`, `E_1(\QQ)` and `E_2(\QQ)` have trivial
+        torsion. At `v = 3`, `P_1` and `P_2` have orders `4` and `6`, and the six
+        points of `X(\GF{3})` give five conditions `(d_1, d_2)`::
+
+            sage: R.<x> = QQ[]
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=5)
+            sage: rec = C._sieve_base_record(3)
+            sage: rec["e"]
+            (4, 6)
+            sage: [divmod(c, 6) for c in C._sieve_codes(rec)]
+            [(0, 1), (0, 5), (1, 0), (2, 3), (3, 0)]
         """
+        if points is None and rec["codes"] is not None:
+            return rec["codes"]
         v = rec["v"]
-        data = self._sieve_data
+        data = self._sieve_setup()
         curves = [tuple(c % v for c in cs) for cs in data["curves"]]
-        tables = rec["tables"] if "tables" in rec else self._sieve_tables(rec)
+        tables = rec["tables"]
+        if tables is None:
+            tables = self._sieve_tables(rec)
+            if points is not None:
+                # the conditions at a prime p of quadratic Chabauty are
+                # computed for many points
+                rec["tables"] = tables
         neg_torsion = []
         for torsion in data["torsion"]:
             lst = []
@@ -4250,13 +4607,10 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
                 Tv = _reduce_point_mod(T, v)
                 lst.append(None if Tv is None else (Tv[0], -Tv[1] % v))
             neg_torsion.append(lst)
-        if points is None:
-            points = self._sieve_X_points(v)
-        pa = [int(self.p)**a for a in rec["alpha"]]
         e1, e2 = rec["e"]
         n2 = len(neg_torsion[1])
-        codes = {}
-        for pt in points:
+        codes = set()
+        for pt in (self._sieve_X_points(v) if points is None else points):
             f1, f2 = self._sieve_phis(pt, v)
             d1s = [(i, tables[0].get(_ec_add_mod(f1, T, curves[0], v)))
                    for i, T in enumerate(neg_torsion[0])]
@@ -4267,24 +4621,100 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
                     continue
                 for j, d2 in d2s:
                     if d2 is not None:
-                        codes.setdefault((d1 % pa[0], d2 % pa[1]), set()).add(
-                            ((i * n2 + j) * e1 + d1) * e2 + d2)
-        return {key: array("q", sorted(s)) for key, s in codes.items()}
+                        codes.add(((i * n2 + j) * e1 + d1) * e2 + d2)
+        codes = array("q", sorted(codes))
+        if points is None:
+            rec["codes"] = codes
+        return codes
+
+    def _sieve_split(self, rec, primes):
+        r"""
+        Return the record ``rec`` of a prime `v` (see :meth:`_sieve_record`) as
+        it is used with the primes ``primes`` of quadratic Chabauty.
+
+        The new record contains the parts ``G`` `= (G_1, G_2)` of `e_1, e_2`
+        whose prime factors are in ``primes``, the other parts ``eprime``
+        `= (e_1/G_1, e_2/G_2)` with their factorisations, and room for the
+        conditions at `v` sorted by `(d_1 \bmod G_1, d_2 \bmod G_2)` (see
+        :meth:`_sieve_index`). With one prime `p`, `G_k` is the `p`-part of
+        `e_k`.
+        """
+        G, eprime = [], []
+        for ei in rec["e"]:
+            g = 1
+            for q in primes:
+                while ei % (g * q) == 0:
+                    g *= q
+            G.append(g)
+            eprime.append(ei // g)
+        return {"v": rec["v"], "e": rec["e"], "base": rec, "G": tuple(G),
+                "eprime": tuple(eprime),
+                "eprime_factors": tuple({int(q): int(m) for q, m in ZZ(ei).factor()}
+                                        for ei in eprime),
+                "point": False, "index": None, "cache": {}}
+
+    def _sieve_context(self, primes):
+        r"""
+        Return the data of the Mordell--Weil sieve for the primes ``primes`` of
+        quadratic Chabauty: the records of the auxiliary primes `v` that are
+        not in ``primes`` (see :meth:`_sieve_split`), and the primes `q` by which
+        the sieve multiplies its modulus. These are the primes `q` not in
+        ``primes`` for which some power `q^j \le 64` divides some `e_k/G_k`.
+        """
+        data = self._sieve_setup()
+        primes = tuple(sorted(int(q) for q in primes))
+        if primes not in data["contexts"]:
+            records = [self._sieve_split(rec, primes)
+                       for v, rec in sorted(data["records"].items()) if v not in primes]
+            eprimes = [rec["eprime"] for rec in records]
+            for q in primes:
+                rec = self._sieve_base_record(q)
+                if rec is not None:
+                    eprimes.append(self._sieve_split(rec, primes)["eprime"])
+            lifts = []
+            for qj in range(2, self._sieve_max_prime_power + 1):
+                qj = ZZ(qj)
+                if not qj.is_prime_power() or any(qj % q == 0 for q in primes):
+                    continue
+                if any(e % qj == 0 for ep in eprimes for e in ep):
+                    lifts.append(int(qj.prime_divisors()[0]))
+            data["contexts"][primes] = {"primes": primes, "records": records, "lifts": lifts}
+        return data["contexts"][primes]
+
+    def _sieve_index(self, rec, points=None):
+        r"""
+        Return the conditions at the prime `v` of the record ``rec`` (see
+        :meth:`_sieve_split`) for the points of `X(\GF{v})` (or of ``points``).
+
+        OUTPUT: a dictionary. The value at the key `(r_1, r_2)` is an array of
+        the integers of :meth:`_sieve_codes` for the tuples `(i, j, d_1, d_2)`
+        with `d_k \equiv r_k \bmod G_k`.
+        """
+        codes = self._sieve_codes(rec["base"], points)
+        G1, G2 = rec["G"]
+        if G1 == G2 == 1:
+            return {(0, 0): codes}
+        e1, e2 = rec["e"]
+        index = {}
+        for c in codes:
+            c1, d2 = divmod(c, e2)
+            index.setdefault((c1 % e1 % G1, d2 % G2), []).append(c)
+        return {key: array("q", lst) for key, lst in index.items()}
 
     def _sieve_projection(self, rec, residues, h):
         r"""
-        Return the conditions at the prime `v` of the record ``rec`` that
-        matter for the residues ``residues`` `= [(c_1, k_1), (c_2, k_2)]` and
-        the moduli ``h`` `= (h_1, h_2)`.
+        Return the conditions at the prime `v` of the record ``rec`` (see
+        :meth:`_sieve_split`) that matter for the residues ``residues``
+        `= [(c_1, N_1), (c_2, N_2)]`, `n_k \equiv c_k \bmod N_k`, and the moduli
+        ``h`` `= (h_1, h_2)`.
 
         OUTPUT: the set of the integers `(t h_1 + (d_1 \bmod h_1)) h_2 +
         (d_2 \bmod h_2)` for the conditions `(i, j, d_1, d_2)` at `v` (see
-        :meth:`_sieve_index`) with `d_k \equiv c_k \bmod p^{\min(\alpha_k, k_k)}`.
+        :meth:`_sieve_codes`) with `d_k \equiv c_k \bmod \gcd(N_k, G_k)`.
         """
         if rec["index"] is None:
             rec["index"] = self._sieve_index(rec)
         index = rec["index"]
-        alpha = rec["alpha"]
         e1, e2 = rec["e"]
         h1, h2 = h
 
@@ -4297,61 +4727,142 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
                     S.add((t * h1 + d1 % h1) * h2 + d2 % h2)
             return S
 
-        if alpha == (0, 0):
-            # these conditions do not depend on the point
+        G = rec["G"]
+        if G == (1, 1):
+            # these conditions do not depend on the residues
             if h not in rec["cache"]:
                 rec["cache"][h] = project(index.values())
             return rec["cache"][h]
-        p = int(self.p)
-        g = [p**min(a, k) for a, (c, k) in zip(alpha, residues)]
-        cs = tuple(int(c % gk) for (c, k), gk in zip(residues, g))
-        if all(k >= a for a, (c, k) in zip(alpha, residues)):
+        g = [math.gcd(Gk, Nk) for Gk, (ck, Nk) in zip(G, residues)]
+        cs = tuple(ck % gk for (ck, Nk), gk in zip(residues, g))
+        if g[0] == G[0] and g[1] == G[1]:
             keys = [cs]
         else:
             keys = [key for key in index if key[0] % g[0] == cs[0] and key[1] % g[1] == cs[1]]
         return project(index[key] for key in keys if key in index)
 
-    def _sieve_point(self, z, lift=True):
+    def _sieve_local(self, z):
         r"""
-        Return ``True`` if the Mordell--Weil sieve proves that the point ``z``
-        of `X(\QQ_p)` is not rational.
+        Return what the Mordell--Weil sieve needs to know about the point ``z``
+        of `X(\QQ_p)`: a dictionary with the prime ``p``, the ``residues``
+        `[(c_1, N_1), (c_2, N_2)]`, where `n_k \equiv c_k \bmod N_k` and `N_k`
+        is a power of `p` (see :meth:`_sieve_residues`), and the reduction
+        ``zbar`` of ``z`` modulo `p`, written as in :meth:`_sieve_X_points`
+        (``None`` if the precision of ``z`` is too small).
 
-        See :meth:`mordell_weil_sieve`. With ``lift=False``, only the modulus
-        `p^k` is used, with the auxiliary primes whose conditions are already
-        computed: this is a quick test.
+        Return ``None`` if the `p`-adic logarithms show that ``z`` is not
+        rational.
+
+        EXAMPLES::
+
+            sage: R.<x> = QQ[]
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=5, prec=10)
+            sage: C._sieve_local(C.HQp(1/2, 9/8))
+            {'p': 5, 'residues': [(1953123, 1953125), (3, 1953125)], 'zbar': (3, 3)}
         """
+        if not hasattr(self, "LogP1"):
+            self._setup_models_and_heights()
+            self._setup_alphas()
         residues = self._sieve_residues(z)
         if residues is None:
-            return True
+            return None
+        p = int(self.p)
+        key = _point_key(z)
+        if key is None:
+            zbar = None
+        elif key[0] == "infinity":
+            zbar = ("inf", int(key[1]))
+        else:
+            zbar = (int(key[0]), int(key[1]))
+        return {"p": p, "residues": [(int(c), p**int(k)) for c, k in residues], "zbar": zbar}
+
+    def _sieve_combined(self, local_data, lift=True):
+        r"""
+        Return ``True`` if the Mordell--Weil sieve proves that no rational
+        point of `X` is close to all the points that ``local_data`` describes.
+
+        INPUT:
+
+        - ``local_data`` -- a list of dictionaries, as returned by
+          :meth:`_sieve_local`, for distinct primes `p`
+        - ``lift`` -- boolean (default: ``True``); see :meth:`_sieve_point`
+
+        This is the sieve of :meth:`mordell_weil_sieve` for several primes
+        `p` at once ([BP2024]_, Sections 4.2 and 4.3). If a rational point is
+        close to all these points, then its `n_k` satisfy all the congruences
+        `n_k \equiv c_k \bmod N_k`; the Chinese remainder theorem turns them
+        into one congruence modulo the product of the `N_k`. At each prime `p`,
+        the reduction of the point modulo `p` gives a condition, as in step 2
+        of :meth:`mordell_weil_sieve`.
+
+        EXAMPLES:
+
+        The rational point `(1/2, 9/8)` of `y^2 = x^6 + x^2 + 1` is never ruled
+        out, with one prime or with two. But no rational point is `5`-adically
+        close to `(1/2, 9/8)` and `7`-adically close to `(0, 1)`::
+
+            sage: R.<x> = QQ[]
+            sage: H = HyperellipticCurve(x^6 + x^2 + 1)
+            sage: C5 = QuadraticChabautyBielliptic(H, p=5, prec=10)
+            sage: C7 = C5._at_prime(7)
+            sage: L5 = C5._sieve_local(C5.HQp(1/2, 9/8))
+            sage: L7 = C7._sieve_local(C7.HQp(1/2, 9/8))
+            sage: C5._sieve_combined([L5]), C5._sieve_combined([L5, L7])
+            (False, False)
+            sage: C5._sieve_combined([L5, C7._sieve_local(C7.HQp(0, 1))])
+            True
+
+        A point that is `7`-adically close to a rational point is usually not
+        ruled out, with one prime or with two. Here `z \equiv (1/2, 9/8) \bmod
+        7^3`; to rule it out, the sieve would need a prime `v` such that `7^4`
+        divides the order of `P_1` or `P_2` modulo `v`, so `v > 2401`::
+
+            sage: z = C7.HQp.lift_x(C7.Qp(1/2 + 7^3))
+            sage: z = z if (z[1] - 9/8).valuation() > 0 else C7.HQp(z[0], -z[1])
+            sage: C7._sieve_point(z), C5._sieve_combined([L5, C7._sieve_local(z)])
+            (False, False)
+        """
         data = self._sieve_setup()
-        records = data["records"]
+        primes = tuple(sorted(L["p"] for L in local_data))
+        ctx = self._sieve_context(primes)
+        residues = []
+        for k in (0, 1):
+            c, N = 0, 1
+            for L in local_data:
+                ck, Nk = L["residues"][k]
+                c, N = c + N * ((ck - c) * pow(N, -1, Nk) % Nk), N * Nk
+            residues.append((c, N))
+        # the conditions at the primes p, from the reductions of the points
+        point_records = []
+        for L in local_data:
+            rec = self._sieve_base_record(L["p"])
+            if rec is not None and L["zbar"] is not None:
+                rec = self._sieve_split(rec, primes)
+                rec["point"] = True
+                rec["index"] = self._sieve_index(rec, [L["zbar"]])
+                point_records.append(rec)
+        records = ctx["records"]
         if not lift:
             records = [rec for rec in records if rec["index"] is not None]
-        # the condition at p: the reduction of z modulo p
-        if data["p_record"] is not None:
-            key = _point_key(z)
-            if key is not None:
-                zbar = ("inf", int(key[1])) if key[0] == "infinity" else (int(key[0]), int(key[1]))
-                rec = dict(data["p_record"], cache={})
-                rec["index"] = self._sieve_index(rec, [zbar])
-                records = [rec] + records
+        records = point_records + records
         n1, n2 = (len(T) for T in data["torsion"])
         # a candidate (t, b_1, b_2) stands for (T_{1,i}, T_{2,j}) and the
-        # classes of n_1, n_2 modulo p^k B, with t = i n_2 + j, n_k = b_k mod B
-        # and n_k = c_k mod p^k
+        # classes of n_1, n_2 modulo N_k B, with t = i n_2 + j, n_k = b_k mod B
+        # and n_k = c_k mod N_k
         candidates = {(t, 0, 0) for t in range(n1 * n2)}
-        # the modulus p^k: only the conditions with alpha != (0, 0) matter
+        # the moduli N_k: only the conditions with G != (1, 1) and those at
+        # the primes p matter
         for rec in records:
-            if rec["alpha"] != (0, 0) or rec["v"] == self.p:
+            if rec["point"] or rec["G"] != (1, 1):
                 S = self._sieve_projection(rec, residues, (1, 1))
                 candidates = {c for c in candidates if c[0] in S}
                 if not candidates:
                     return True
         if not lift:
             return False
-        # the moduli p^k B, with B = q_1 q_2 ... q_s
+        # the moduli N_k B, with B = q_1 q_2 ... q_s
         B, exponents = 1, {}
-        for q in data["lifts"]:
+        for q in ctx["lifts"]:
             if len(candidates) * q**2 > self._sieve_max_candidates:
                 break
             candidates = {(t, b1 + B * s1, b2 + B * s2) for (t, b1, b2) in candidates
@@ -4370,6 +4881,20 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
                 if not candidates:
                     return True
         return False
+
+    def _sieve_point(self, z, lift=True):
+        r"""
+        Return ``True`` if the Mordell--Weil sieve proves that the point ``z``
+        of `X(\QQ_p)` is not rational.
+
+        See :meth:`mordell_weil_sieve`. With ``lift=False``, only the modulus
+        `p^k` is used, with the auxiliary primes whose conditions are already
+        computed: this is a quick test.
+        """
+        L = self._sieve_local(z)
+        if L is None:
+            return True
+        return self._sieve_combined([L], lift=lift)
 
     def mordell_weil_sieve(self, points):
         r"""
@@ -4416,9 +4941,10 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
 
         A point that is `p`-adically very close to a rational point is
         usually not ruled out, because it satisfies the same conditions as
-        this rational point for all but very few primes `v`. In that case,
-        :meth:`solve` with another prime `p` may help: a rational point
-        survives the sieve for every `p`.
+        this rational point for all but very few primes `v`. In that case
+        another prime helps: :meth:`solve` uses the other primes of ``p``
+        (see :meth:`solve`), and a rational point survives the sieve for
+        every prime.
 
         EXAMPLES:
 
@@ -4461,7 +4987,51 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
     # Putting it together
     # ------------------------------------------------------------------
 
-    def _solve(self):
+    def _at_prime(self, q):
+        r"""
+        Return the instance of this class for the prime ``q``, with the same
+        options as ``self``.
+
+        The new instance shares with ``self`` the Mordell--Weil groups of `E_1`
+        and `E_2`, so it uses the same generators `P_1` and `P_2`. It also
+        shares the rational points found by the search and the data of the
+        sieve.
+
+        EXAMPLES::
+
+            sage: R.<x> = QQ[]
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=5, prec=10)
+            sage: C7 = C._at_prime(7)
+            sage: C7.p, C7.prec, C._at_prime(7) is C7, C._at_prime(5) is C
+            (7, 10, True, True)
+            sage: C7._mordell_weil_over_Q(1) is C._mordell_weil_over_Q(1)
+            True
+        """
+        q = ZZ(q)
+        if q == self.p:
+            return self
+        if q not in self._siblings:
+            C = type(self)(self.H, p=q, prec=self.prec,
+                           potential_good_primes=self.potential_good_primes,
+                           verbose=self.verbose, sieve=self.sieve,
+                           sieve_bound=self.sieve_bound)
+            C._cache = self._cache
+            self._siblings[q] = C
+        return self._siblings[q]
+
+    def _quadratic_chabauty(self):
+        r"""
+        Run quadratic Chabauty at the prime ``self.p``, and the Mordell--Weil
+        sieve on its output (if ``self.sieve``).
+
+        OUTPUT: a pair ``(rational, other)`` of lists, with one entry for each
+        element of `\Omega`. ``rational[l]`` is the list of the rational points
+        found for ``self.Omega[l]``, and ``other[l]`` is the list of the points
+        of `X(\QQ_p)` for ``self.Omega[l]`` that are not recognised as
+        rational points and that the sieve does not rule out. The points lie
+        in the residue discs ``self.discs`` (one disc for each orbit of the
+        automorphisms).
+        """
         r1, r2 = self.ranks()
         if (r1, r2) != (1, 1):
             raise ValueError("quadratic Chabauty needs rank E1(QQ) = rank E2(QQ) = 1, "
@@ -4473,6 +5043,7 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
             self._compute_omega()
         else:
             self.Omega = [self.Qp(w) for w in self._Omega_input]
+            self.Omega_labels = None
         self._find_points()
 
         rational, other, rational_padic = [], [], []
@@ -4510,10 +5081,123 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
                 if self._sieve_point(P, lift=False):
                     raise RuntimeError("the Mordell-Weil sieve rules out the rational point "
                                        "%s; the precision is probably too low" % (R,))
+        return rational, other
+
+    # the largest number of pairs of points that the sieve tests when it
+    # combines a new prime with the primes used before
+    _max_combinations = 10**5
+
+    def _use_more_primes(self, rational, other):
+        r"""
+        Use the primes ``self.primes[1:]`` in turn, as long as points are left.
+
+        INPUT: the output ``(rational, other)`` of :meth:`_quadratic_chabauty`
+        at ``self.p``.
+
+        OUTPUT: the same two lists, with the rational points found at the
+        other primes added, and without the points of ``other`` that the sieve
+        rules out with the help of the other primes. See :meth:`solve`.
+
+        EXAMPLES:
+
+        For `y^2 = -3x^6 + 5x^4 + 9x^2 - 7`, the sieve leaves one point at
+        `p = 5` and one at `p = 11` (four with their images under the
+        automorphisms). The four pairs have a common label, and the sieve
+        with `5` and `11` together rules out three of them. The sieve at
+        `p = 13` leaves no point, so the points `(\pm 1, \pm 2)` are all the
+        rational points::
+
+            sage: R.<x> = QQ[]
+            sage: H = HyperellipticCurve(-3*x^6 + 5*x^4 + 9*x^2 - 7)
+            sage: C = QuadraticChabautyBielliptic(H, p=[5, 11], prec=12, up_to_auto=True)
+            sage: rational_points, other_points = C.solve()
+            sage: rational_points, len(other_points), C.primes_used
+            ([(-1 : -2 : 1)], 1, [5, 11])
+            sage: C = QuadraticChabautyBielliptic(H, prec=12, up_to_auto=True)
+            sage: C.solve(), C.primes_used
+            (([(-1 : -2 : 1)], []), [5, 11, 13])
+        """
+        # A chain stands for a possible rational point P. It contains the
+        # data of the sieve (see _sieve_local) of points that are close to P at
+        # the primes used so far, the labels that rho(P) may have, and the
+        # point z of X(Q_p), p = self.p, that is close to P.
+        chains = []
+        for l, lst in enumerate(other):
+            for z in lst:
+                L = self._sieve_local(z)
+                if L is not None:
+                    chains.append(([L], self.Omega_labels[l], z))
+        known = _PointSet()
+        for lst in rational:
+            for R in lst:
+                for S in self._orbit(R):
+                    known.add(S)
+        for q in self.primes[1:]:
+            self._print("%s points of X(Q_%s) are left (up to the automorphisms); quadratic "
+                        "Chabauty at p = %s" % (len(_unique_points([z for _, _, z in chains])),
+                                                self.p, q))
+            C = self._at_prime(q)
+            try:
+                rational_q, other_q = C._quadratic_chabauty()
+            except (ArithmeticError, RuntimeError, ValueError) as err:
+                warnings.warn("quadratic Chabauty at p = %s failed (%s); this prime is "
+                              "not used" % (q, err))
+                continue
+            self.primes_used.append(q)
+            # a rational point that was not recognised at self.p
+            for l, lst in enumerate(rational_q):
+                for R in lst:
+                    if R in known:
+                        continue
+                    js = [j for j, labels in enumerate(self.Omega_labels)
+                          if labels & C.Omega_labels[l]]
+                    if not js:
+                        raise RuntimeError("the rational point %s, found with p = %s, has "
+                                           "no label of Omega for p = %s" % (R, q, self.p))
+                    rational[js[0]].append(R)
+                    for S in self._orbit(R):
+                        known.add(S)
+            # the points left at q, with their images under the automorphisms:
+            # a rational point P is close to one of them
+            left = []
+            for l, lst in enumerate(other_q):
+                for w in lst:
+                    for w2 in self._orbit(w):
+                        L = C._sieve_local(w2)
+                        if L is not None:
+                            left.append((L, C.Omega_labels[l]))
+            # the pairs with a common label
+            pairs = [(chain, L, chain[1] & labels) for chain in chains
+                     for L, labels in left if chain[1] & labels]
+            if len(pairs) > self._max_combinations:
+                self._print("%s pairs of points: too many to combine p = %s with the "
+                            "primes before" % (len(pairs), q))
+                continue
+            chains = [(chain[0] + [L], labels, chain[2]) for chain, L, labels in pairs
+                      if not self._sieve_combined(chain[0] + [L])]
+            self._print("p = %s: %s points are left (with their images under the "
+                        "automorphisms); %s pairs have a common label, and the sieve with "
+                        "the primes %s together leaves %s of them"
+                        % (q, len(left), len(pairs), self.primes_used, len(chains)))
+            if not chains:
+                break
+        keep = _PointSet()
+        for _, _, z in chains:
+            keep.add(z)
+        other = [[z for z in lst if z in keep] for lst in other]
+        return rational, other
+
+    def _solve(self):
+        self.primes_used = []
+        rational, other = self._quadratic_chabauty()
+        self.primes_used.append(self.p)
+        if self.sieve and any(other) and len(self.primes) > 1:
+            rational, other = self._use_more_primes(rational, other)
         if self.omega_info:
             return ([self._finalize(lst) for lst in rational],
                     [self._finalize(lst) for lst in other])
-        return found, self._finalize([P for lst in other for P in lst])
+        return (self._finalize([R for lst in rational for R in lst]),
+                self._finalize([P for lst in other for P in lst]))
 
     def solve(self):
         r"""
@@ -4521,16 +5205,42 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
 
         OUTPUT: a pair ``(rational_points, other_points)``. ``rational_points``
         is a list of rational points of `X`. ``other_points`` is a list of
-        points of `X(\QQ_p)` that are zeros of some `\rho - \omega`, that
-        were not recognised as rational points and that the Mordell--Weil sieve
-        could not rule out (with ``sieve=True``, the default). Their precision
-        is in general smaller than ``prec``. If ``other_points`` is empty,
-        ``rational_points`` is the whole set `X(\QQ)`. Otherwise another
-        prime `p` may help: a rational point is never ruled out, whatever `p`
-        is.
+        points of `X(\QQ_p)`, for the first prime `p`, that are zeros of some
+        `\rho - \omega`, that were not recognised as rational points and that
+        the Mordell--Weil sieve could not rule out (with ``sieve=True``, the
+        default). Their precision is in general smaller than ``prec``. If
+        ``other_points`` is empty, ``rational_points`` is the whole set
+        `X(\QQ)`.
 
         With ``omega_info=True``, both lists are split into one list for each
         element of `\Omega`.
+
+        ALGORITHM:
+
+        Quadratic Chabauty runs at the first prime `p`, and the sieve rules
+        out most of the points that are not rational (see
+        :meth:`mordell_weil_sieve`). If points are left and ``p`` has more
+        primes (the default ``p=None`` gives three), the next prime `q` is
+        used, as in [BP2024]_, Sections 4.2 and 4.3:
+
+        1. Quadratic Chabauty and the sieve run at `q`. If they leave no
+           point, the rational points found are all the rational points.
+
+        2. Otherwise, a rational point `P` that was not found is close to a
+           point `z` left at `p`, and also to a point `w` left at `q` (after
+           an automorphism of `X`). Both are zeros of some `\rho - \omega`
+           with the same label of `\omega` (see :meth:`_compute_omega`). For
+           each pair `(z, w)` with a common label, the sieve uses both points
+           together: the congruences for `n_1, n_2` modulo powers of `p` and
+           of `q` (joined by the Chinese remainder theorem), and the reductions
+           of `z` modulo `p` and of `w` modulo `q` (see
+           :meth:`_sieve_combined`). A point `z` is left only if some pair
+           with `z` is left.
+
+        3. The pairs that are left are combined in the same way with the
+           next prime, and so on.
+
+        The attribute ``primes_used`` lists the primes that were used.
 
         If `E_1(\QQ)` or `E_2(\QQ)` has rank `0`, the output is computed from the
         torsion points, as in :meth:`ChabautyBielliptic.solve`, and
@@ -4550,6 +5260,32 @@ class QuadraticChabautyBielliptic(ChabautyBielliptic):
             sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(x^6 + x^2 + 1), p=5, prec=10, up_to_auto=True, sieve=False)
             sage: len(C.solve()[1])                             # long time
             4
+
+        For `y^2 = 3x^6 + 4x^4 + 4x^2 + 52`, the sieve at `p = 11` leaves 44
+        points up to the automorphisms, and the sieve at `p = 19` leaves none.
+        So the rational points are `(\pm 2, \pm 18)`::
+
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(3*x^6 + 4*x^4 + 4*x^2 + 52), prec=15)
+            sage: C.primes
+            [11, 19, 29]
+            sage: C.solve()                                     # long time
+            ([(-2 : -18 : 1), (-2 : 18 : 1), (2 : -18 : 1), (2 : 18 : 1)], [])
+            sage: C.primes_used                                 # long time
+            [11, 19]
+
+        For `y^2 = 14x^6 + 10x^4 + 3x^2 - 2`, no prime is enough by itself. Up
+        to the automorphisms, the sieve leaves 15 points at `p = 13`, 6 at
+        `p = 29` and 7 at `p = 31`. With their images under the automorphisms,
+        the 6 points at `p = 29` give 15 * 24 = 360 pairs; only 4 of them have
+        a common label, and the sieve with `13` and `29` together rules out 3
+        of them. No point left at `p = 31` has a common label with the last
+        pair. So the rational points are `(\pm 1, \pm 5)`::
+
+            sage: C = QuadraticChabautyBielliptic(HyperellipticCurve(14*x^6 + 10*x^4 + 3*x^2 - 2), prec=15)
+            sage: C.solve()                                     # long time
+            ([(-1 : -5 : 1), (-1 : 5 : 1), (1 : -5 : 1), (1 : 5 : 1)], [])
+            sage: C.primes_used                                 # long time
+            [13, 29, 31]
         """
         return ChabautyBielliptic.solve(self)
 
